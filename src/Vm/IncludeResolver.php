@@ -23,6 +23,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/../Support/Utf8.php';
+
 final class IncludeResolver
 {
     /** @var array<int,array{seg:array,funcs:array,classes:array,funcParams:array,classParams:array,globals:array}> 全局嵌入表（跨递归共享） */
@@ -277,8 +279,7 @@ final class IncludeResolver
             static function (array $m): string {
                 $c = $m[1];
                 if ($c[0] === 'u' && isset($c[1]) && $c[1] === '{') {
-                    $ch = mb_chr((int) hexdec(substr($c, 2, -1)), 'UTF-8');
-                    return $ch === false ? '' : $ch;
+                    return Utf8::chr((int) hexdec(substr($c, 2, -1)));
                 }
                 if ($c[0] === 'x') {
                     return chr((int) (hexdec(substr($c, 1)) & 0xFF));

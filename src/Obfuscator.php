@@ -1065,6 +1065,9 @@ final class Obfuscator
             case 'var':
                 $tokens = (new VariableObfuscator($this->salt, $this->logger))->process($tokens, $cfg);
                 break;
+            case 'varpack':
+                $tokens = (new TopVarPacker($this->salt, $this->logger))->process($tokens, $cfg);
+                break;
             case 'func':
                 $tokens = (new FunctionObfuscator($this->salt, $this->logger, $this->symbols))->process($tokens, $cfg, $ctx);
                 if ($cfg->get('func_call_enc')) {
@@ -1143,6 +1146,11 @@ final class Obfuscator
         switch ($name) {
             case 'var':
                 $map['var_length'] = (int) ($params['length'] ?? 8);
+                break;
+            case 'varpack':
+                $map['var_pack']          = true;
+                $map['var_pack_segments'] = (int) ($params['segments'] ?? 3);
+                $map['var_pack_min']      = (int) ($params['min'] ?? 3);
                 break;
             case 'func':
                 $map['func_length'] = (int) ($params['length'] ?? 10);
@@ -2095,6 +2103,13 @@ final class Obfuscator
         $ws = new Whitespace($this->logger);
 
         $ctx = [];
+
+        // v1.3.2 最外层变量内容编码：必须排在 string【之前】——字符串层会把字面量
+        // 换成 base64_decode(...)，此后再也认不出"原始明文"，拼接也就无从下手。
+        if ($this->config->get('var_pack')) {
+            $packer = new TopVarPacker($this->salt, $this->logger);
+            $tokens = $packer->process($tokens, $this->config);
+        }
 
         $tokens = $var->process($tokens, $this->config);
         $tokens = $func->process($tokens, $this->config, $ctx);

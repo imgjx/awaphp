@@ -53,6 +53,21 @@ final class LayerDescriptor
                 ],
                 'tags' => ['基础'],
             ],
+            'varpack' => [
+                'kind'  => 'token',
+                'label' => '最外层变量内容编码',
+                'desc'  => '全局作用域（不在函数/类体内）赋值语句右侧的字符串字面量，拆成 2~6 段'
+                    . '常量拼接：$cfg = \'pro\'.\'duction\'。（编译期折叠，运行期零指令）'
+                    . '是"极其廉价"的一层：不产生函数调用、不改变运行特征，'
+                    . '专治文件开头那一片一眼可读的配置串 / SQL / 密钥表',
+                'params' => [
+                    'segments' => ['label' => '最多拆分段数', 'type' => self::T_INT, 'default' => 3, 'min' => 2, 'max' => 6,
+                                   'hint' => '每串最多拆成几段常量再拼接（2=最少，6=最碎）'],
+                    'min'      => ['label' => '最短长度', 'type' => self::T_INT, 'default' => 3, 'min' => 0, 'max' => 64,
+                                   'hint' => '短于该字节数的字符串不拆（0=不限制）'],
+                ],
+                'tags' => ['基础', '编码', '廉价'],
+            ],
             'func' => [
                 'kind'  => 'token',
                 'label' => '函数名混淆',

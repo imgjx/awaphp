@@ -22,6 +22,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../Support/LoopScanTrait.php';
+require_once __DIR__ . '/../Support/Utf8.php';
 
 final class StringRuntimeAssembler
 {
@@ -192,8 +193,8 @@ final class StringRuntimeAssembler
                         }
                         break;
                     case 'u':
-                        if (preg_match('/^\{([0-9a-fA-F]+)\}/', substr($inner, $i + 2), $m) && function_exists('mb_chr')) {
-                            $out .= mb_chr(hexdec($m[1]), 'UTF-8');
+                        if (preg_match('/^\{([0-9a-fA-F]+)\}/', substr($inner, $i + 2), $m)) {
+                            $out .= Utf8::chr((int) hexdec($m[1]));
                             $i += 2 + strlen($m[0]);
                         } else {
                             $out .= '\\u'; $i += 2; // 无 mb_chr：保留原样（调用方会跳过不可解码串）

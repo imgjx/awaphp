@@ -74,7 +74,7 @@ final class JunkFunctions
             case 3: // 定长裁剪类
                 return "function {$name}(\${$p1},\${$p2}){"
                     . "\$n=(int)\${$p2};if(\$n<=0){return '';}"
-                    . "return str_pad(mb_substr((string)\${$p1},0,\$n),\$n,' ',STR_PAD_RIGHT); }";
+                    . "return str_pad(substr((string)\${$p1},0,\$n),\$n,' ',STR_PAD_RIGHT); }";
             case 4: // 键值映射类
                 return "function {$name}(\${$p1},\${$p2}=null){"
                     . "static \$m_{$p1}=null;"

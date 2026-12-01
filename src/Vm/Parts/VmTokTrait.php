@@ -32,6 +32,17 @@ trait VmTokTrait
                 if (in_array($tk[0], [T_COMMENT, T_DOC_COMMENT], true)) {
                     continue;
                 }
+                // 语句级 EVAL 回退把文本直接喂给 eval()，而 eval 的输入不能带 PHP 开标签：
+                // 文件首条语句的 token 片段通常以 `<?php` 开头，原样传入会
+                // "syntax error, unexpected token <"（整文件 fatal）。开标签在这里剥掉；
+                // `<?=` 等价改写为 echo（它的语义就是 echo）。
+                if ($tk[0] === T_OPEN_TAG) {
+                    continue;
+                }
+                if ($tk[0] === T_OPEN_TAG_WITH_ECHO) {
+                    $out .= 'echo ';
+                    continue;
+                }
                 if ($tk[0] === T_INLINE_HTML || $tk[0] === T_CLOSE_TAG) {
                     $hasHtml = true;
                 }

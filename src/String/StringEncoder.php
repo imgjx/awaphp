@@ -26,6 +26,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../Support/LoopScanTrait.php';
+require_once __DIR__ . '/../Support/Utf8.php';
 
 final class StringEncoder
 {
@@ -278,7 +279,7 @@ final class StringEncoder
                     case 'u':
                         if (preg_match('/^\{([0-9a-fA-F]+)\}/', substr($inner, $i + 2), $m)) {
                             $cp = hexdec($m[1]);
-                            $out .= mb_chr($cp, 'UTF-8');
+                            $out .= Utf8::chr((int) $cp);
                             $i += 2 + strlen($m[0]) + 2;
                         } else {
                             $out .= '\\u'; $i += 2;

@@ -10,7 +10,7 @@ declare(strict_types=1);
 
 // ============ 工具信息配置区 ============
 define('OBFUSCATOR_NAME',    '嗷呜awaのphp混淆器');
-define('OBFUSCATOR_VERSION', '1.3.1');
+define('OBFUSCATOR_VERSION', '1.3.2');
 define('OBFUSCATOR_AUTHOR',  'awa');
 
 // ============ 加载核心库 ============
@@ -25,6 +25,7 @@ foreach ([
     'src/Support/TokenScan.php',
     'src/Support/DeclareHoist.php',
     'src/Support/ConstExprScan.php',
+    'src/Support/Utf8.php',
     'src/Confrontation/ConfrontRng.php',
     'src/Support/DynamicSymbols.php',
     'src/Logger.php',
@@ -37,6 +38,7 @@ foreach ([
     'src/ShellProtector.php',
     'src/Obfuscator.php',
     'src/Variable/VariableObfuscator.php',
+    'src/Variable/TopVarPacker.php',
     'src/Function_/FunctionObfuscator.php',
     'src/Function_/FunctionCallEncoder.php',
     'src/Class_/ClassObfuscator.php',
@@ -294,6 +296,23 @@ function obf_parse_args(array $argv): array
             $out['var_keep_params'] = false;
             continue;
         }
+        // v1.3.2 最外层变量内容编码（默认开）：顶层赋值语句的字面量拆成常量拼接
+        if ($a === '--var-pack') {
+            $out['var_pack'] = true;
+            continue;
+        }
+        if ($a === '--no-var-pack') {
+            $out['var_pack'] = false;
+            continue;
+        }
+        if (preg_match('/^--var-pack-segments=(\d+)$/', $a, $mm)) {
+            $out['var_pack_segments'] = (int) $mm[1];
+            continue;
+        }
+        if (preg_match('/^--var-pack-min=(\d+)$/', $a, $mm)) {
+            $out['var_pack_min'] = (int) $mm[1];
+            continue;
+        }
         if (str_starts_with($a, '--')) {
             $body = substr($a, 2);
             if (str_contains($body, '=')) {
@@ -407,6 +426,11 @@ function obf_help(): string
 变量 / 函数 / 类
       --var-length=    变量名混淆后长度
       --var-split=     变量值拆分段数（>1 生效）
+      --var-pack       最外层变量内容编码（默认开）：全局作用域赋值右侧的字符串拆成
+                       2~6 段常量拼接（'pro'.'duction'），PHP 编译期折叠、运行期零开销
+      --no-var-pack    关闭最外层变量内容编码
+      --var-pack-segments=N  每串最多拆几段（2-6，默认 3）
+      --var-pack-min=N 短于 N 字节的串不拆（默认 3，0=不限制）
       --var-keep-props   保留属性名不改（框架/DI/反射/ORM 按属性名读写时必须开；预设默认已开）
       --var-keep-params  保留方法参数名不改（ThinkPHP 等按参数名绑定/命名实参时必须开；预设默认已开）
       --no-var-keep-props    【仅封闭代码】允许重命名属性名（默认保留）

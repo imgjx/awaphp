@@ -23,6 +23,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../ShellBinding.php';
+require_once __DIR__ . '/../Support/Utf8.php';
 
 final class VmRuntimeGenerator
 {
@@ -1075,19 +1076,18 @@ final class VmRuntimeGenerator
      * 注意：UNI_DIGITS 是多字节 UTF-8 字符串，用 `$str[$i]` 取的是**单个字节**，
      * 拼进标识符会截断字符 → 产物出现非法 UTF-8 → php -l 直接报
      * "syntax error, unexpected variable"（并让逐层壳自保护整层回滚）。
-     * 必须走 mb_substr 按字符切。
+     * 必须按【码点】切（见 Utf8::charAt），不能用 $str[$i]。
      */
     private static function uniDigit(int $i): string
     {
-        $c = mb_substr(self::UNI_DIGITS, max(0, $i) % 10, 1, 'UTF-8');
-        return ($c === '' || $c === false) ? '零' : $c;
+        $c = Utf8::charAt(self::UNI_DIGITS, max(0, $i) % 10);
+        return $c === '' ? '零' : $c;
     }
 
     private function uniChar(string $label): string
     {
         $cp = $this->salt->deriveInt($label, self::CJK_MIN, self::CJK_MAX);
-        $c = mb_chr($cp, 'UTF-8');
-        return ($c === false || $c === '') ? '变' : $c;
+        return Utf8::chrOr($cp, '变');
     }
 
     private function genName(string $label): string
@@ -1439,7 +1439,7 @@ TPL;
             . 'if(is_int($v)){$___MCFLAG___=3;return $v^$___MCKI___;}'
             . 'if(is_string($v)){$___MCL___=strlen($v);if($___MCL___===0){$___MCFLAG___=4;return \'\';}if($___MCL___>8192){$___MCFLAG___=2;return [\'#\',$v];}$___MCFLAG___=4;return $v^substr($___MCPAD___,0,$___MCL___);}'
             . 'if(is_float($v)||is_bool($v)||$v===null){$___MCFLAG___=5;return $v;}'
-            . 'if(is_array($v)){try{$___MCS___=serialize($v);}catch(\Throwable $___MCE___){$___MCPLAIN___[]=$v;$___MCFLAG___=1;return count($___MCPLAIN___)-1;}$___MCL___=strlen($___MCS___);if($___MCL___>8192){$___MCFLAG___=2;return [\'#\',$v];}$___MCFLAG___=0;return $___MCS___^substr($___MCPAD___,0,$___MCL___);}'
+            . 'if(is_array($v)){try{$___MCS___=serialize($v);}catch(\Throwable $___MCE___){$___MCPLAIN___[]=$v;$___MCFLAG___=1;return count($___MCPLAIN___)-1;}if(is_array($v)&&count($v)<=128){$___MCHR___=false;foreach(array_keys($v) as $___MRK___){if(ReflectionReference::fromArrayElement($v,$___MRK___)!==null){$___MCHR___=true;break;}}if($___MCHR___){$___MCPLAIN___[]=$v;$___MCFLAG___=1;return count($___MCPLAIN___)-1;}}$___MCL___=strlen($___MCS___);if($___MCL___>8192){$___MCFLAG___=2;return [\'#\',$v];}$___MCFLAG___=0;return $___MCS___^substr($___MCPAD___,0,$___MCL___);}'
             . '$___MCPLAIN___[]=$v;$___MCFLAG___=1;return count($___MCPLAIN___)-1;};' . "\n";
         $init = "foreach(\$___INIT___ as \$___IV___){\$___STACK___[]=\$___MCENC___(\$___IV___);\$___MCFLAGS___[]=\$___MCFLAG___;}\n";
         $push = "\$___MCPUSH___=function(\$v)use(&\$___STACK___,&\$___MCFLAGS___,&\$___MCENC___,&\$___MCFLAG___){\$___STACK___[]=\$___MCENC___(\$v);\$___MCFLAGS___[]=\$___MCFLAG___;};\n";
@@ -1462,12 +1462,24 @@ TPL;
             .   "else{\$___MCFLAG___=4;\$___STACK___[]={$v}^substr(\$___MCPAD___,0,\$___MCE_L___);}"
             . "}"
             . "elseif(is_float({$v})||is_bool({$v})||{$v}===null){\$___MCFLAG___=5;\$___STACK___[]={$v};}"
-            . "elseif(is_array({$v})){\$___MCE_P___=false;try{\$___MCE_S___=serialize({$v});}catch(\\Throwable \$___MCE_E___){\$___MCE_P___=true;}"
+            . "elseif(is_array({$v})){"
+            // 含引用元素的数组必须走明文栈：serialize 会把 [&$a[0]] 解引用成值，
+            // 反序列化后与 $a[0] 彻底脱钩（写回丢失）。用反射逐键判定（含嵌套数组的
+            // 元素引用），命中即 plain；PHP 数组复制保留元素引用，语义与原生一致。
+            .   "\$___MCE_HR___=false;"
+            .   "if(count({$v})<=128){\$___MCE_K___=array_keys({$v});\$___MCE_I___=0;"
+            .     "while(!\$___MCE_HR___&&\$___MCE_I___<count(\$___MCE_K___)){"
+            .       "if(ReflectionReference::fromArrayElement({$v},\$___MCE_K___[\$___MCE_I___])!==null){\$___MCE_HR___=true;}"
+            .       "\$___MCE_I___++;}"
+            .   "}"
+            .   "if(\$___MCE_HR___){\$___MCPLAIN___[]={$v};\$___MCFLAG___=1;\$___STACK___[]=count(\$___MCPLAIN___)-1;}"
+            .   "else{\$___MCE_P___=false;try{\$___MCE_S___=serialize({$v});}catch(\\Throwable \$___MCE_E___){\$___MCE_P___=true;}"
             .   "if(\$___MCE_P___){\$___MCPLAIN___[]={$v};\$___MCFLAG___=1;\$___STACK___[]=count(\$___MCPLAIN___)-1;}"
             .   "else{\$___MCE_L___=strlen(\$___MCE_S___);"
             .     "if(\$___MCE_L___>8192){\$___MCFLAG___=2;\$___STACK___[]=['#',{$v}];}"
             .     "else{\$___MCFLAG___=0;\$___STACK___[]=\$___MCE_S___^substr(\$___MCPAD___,0,\$___MCE_L___);}"
             .   "}"
+            . "}"
             . "}"
             . "else{\$___MCPLAIN___[]={$v};\$___MCFLAG___=1;\$___STACK___[]=count(\$___MCPLAIN___)-1;}"
             . "\$___MCFLAGS___[]=\$___MCFLAG___;";

@@ -1684,8 +1684,23 @@ trait VmExprTrait
             // by-ref 位若实参不是简单变量（属性/下标左值 $o->p / $a['k']），VM 栈
             // 无法为其取真实引用；抛 VmUnsupported 让整条语句走 EVAL_STMT 原生兜底
             // （引用语义由 eval 桥接保真，见 NATIVE_REF_POS 注释）。
-            if (in_array($argc, $refPos, true) && !$this->argIsPlainVar($a)) {
-                throw new VmUnsupported('VM：by-ref 原生函数的引用位必须是简单变量（属性/下标左值已回退 EVAL_STMT）');
+            // 引用位判定：原生函数的 NATIVE_REF_POS，以及 VM 用户函数签名里的 refs
+            // （sigCache 由 prescanSignature 填充）。两者都必须绑定到真实帧槽——
+            // 实参是属性/下标左值（$o->p / $a['k']）时栈式传值只能给出一个副本，
+            // 被调方的写回会静默丢失（`f($a[0])` 传值后 $a 不变，且无任何警告）。
+            // 这类语句整条回退 EVAL_STMT，由原生 eval 保真引用语义。
+            $isRefPos = in_array($argc, $refPos, true)
+                || ($callee !== '' && isset($this->sigCache[$callee]['refs'][$argc]));
+            if ($isRefPos && !$this->argIsPlainVar($a)) {
+                // 被调方是本程序内的 VM 函数时，语句级 eval 回退会调用到"只在 VM 里
+                // 存在"的函数 → eval 内 "Call to undefined function" 直接 fatal。
+                // 这类语句只能整文件回退（保留其余混淆层，输出保真）。
+                if ($callee !== '' && isset($this->funcNames[$callee])) {
+                    throw VmUnsupported::fileLevel(
+                        'VM：VM 函数 ' . $callee . ' 的引用参数位是复杂左值（整文件回退）'
+                    );
+                }
+                throw new VmUnsupported('VM：引用参数位必须是简单变量（属性/下标左值已回退 EVAL_STMT）');
             }
             if (!$this->tryCompileSimpleRefArg($a, $code)) {
                 $this->parseExpr($a, $code);

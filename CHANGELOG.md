@@ -1,5 +1,63 @@
 # 更新日志（CHANGELOG）
 
+## v1.3.2 — top-level variable packing, mbstring-free builds, reference semantics
+
+> **(1) New layer: top-level variable content packing (`varpack`, on by default).**
+> The first screenful of an artifact is usually the most readable part of it — `$cfg = ['dsn' => 'mysql:host=…']`
+> — and it survives every "cheap" preset untouched, because encoding it would cost a decoder call per string.
+> `varpack` splits those literals into 2–6 constant fragments joined with `.`:
+>
+> ```php
+> $cfg = ['dsn' => 'mysql:'.'host=127'.'.0.0.1;db'.'name=shop'];
+> ```
+>
+> PHP folds constant concatenation **at compile time**, so the runtime cost is zero instructions, the artifact
+> size is unchanged, and behaviour is byte-identical — this is the cheapest layer in the tool, and it is the
+> only one that also improves the `min` preset (which ships no string decoder). Scope is deliberately narrow:
+> only string literals on the right-hand side of a **global-scope assignment** are rewritten. Function bodies,
+> closures, arrow functions, class bodies and every constant-expression position (`const`, parameter/property
+> defaults, enum cases, attribute arguments) are left alone, and strings immediately followed by `=>` (array
+> keys, `match` arms) keep their original form. Splits are salt-derived, so the same salt reproduces the same
+> artifact. Switches: `--var-pack` / `--no-var-pack`, `--var-pack-segments=N` (2–6), `--var-pack-min=N`.
+> Wired into all six presets ahead of `string` (after that layer runs, the plaintext is already gone).
+>
+> **(2) The obfuscator no longer requires mbstring.** `RuntimeGenerator`, `StringEncoder`, `IncludeResolver`
+> and `StringRuntimeAssembler` called `mb_chr()` / `mb_substr()` directly. mbstring is an *optional* extension:
+> on a `--disable-mbstring` build, an Alpine `php:cli` image or a trimmed panel PHP, every VM build died with
+> `Call to undefined function mb_chr()` before emitting a single byte. A dependency-free `Utf8` helper
+> (pure bit arithmetic — codepoint → bytes, codepoint-indexed character access) now backs all four call sites,
+> so the tool needs nothing beyond `tokenizer` + `zlib`.
+>
+> **(3) The VM's stack encryption silently dropped array-element references.** `$r = [&$a[0]]; $r[0] = 10;`
+> left `$a` untouched. The operand stack serialises values before storing them, and `serialize()` **dereferences**
+> a lone reference element (`a:1:{i:0;i:1;}`) — the element is re-created as a plain value on `unserialize()`,
+> detached from `$a[0]`. Arrays that actually contain reference elements are now detected with
+> `ReflectionReference::fromArrayElement()` (bounded at 128 keys) and pushed as plain values, where PHP's
+> copy-on-write keeps element references intact. Fixed in all three stack implementations (reference runtime,
+> closure stack, JIT inline encoder). Covered by `tests/vm_ref_e2e.php` case `ref_arr_of_ref` (14/14).
+>
+> **(4) Statement-level `EVAL_STMT` fallback carried the `<?php` open tag.** The fallback text is fed straight
+> to `eval()`, which rejects an open tag. A statement that had to fall back *and* happened to be the first
+> statement of the file (the token slice starts at `T_OPEN_TAG`) produced
+> `syntax error, unexpected token "<"` — a fatal artifact, not a silent degradation. `detokenize()` now strips
+> `T_OPEN_TAG` and rewrites `<?=` as `echo`.
+>
+> **(5) A by-reference parameter bound to a complex lvalue lost its write-back silently.** `function f(&$x){…}`
+> called as `f($a[0])` compiled to a by-value push: the callee wrote into a temporary, `$a` never changed, and
+> nothing warned. The compiler now checks the VM function's own signature (`sigCache[...]['refs']`) in addition
+> to the native `NATIVE_REF_POS` table. Because a statement-level `eval` fallback cannot call a function that
+> only exists inside the VM, this case escalates to a file-level fallback — the file keeps every other
+> protection layer and stays correct.
+>
+> **Tests** — new `tests/v132_features.php` (42 assertions: shape, byte-equality across escapes/CJK/emoji/NUL,
+> scope boundaries, `--no-var-pack`, determinism, all four levels, `--repeat=2`). `vm_ref_e2e`,
+> `vm_subscript`, `vm_builtin_modules` (205), `vm_p8` (77), `vm_selfcheck`, `zz_incdec_probe`,
+> `vm_trycatch_probe`, `v131_fixes`, `v126_features`, `v125_features`, `syntax_compat`, `salt_regression`,
+> `statemachine_native` all pass on a PHP 8.3 build **without mbstring**.
+>
+> Still open: by-ref variadic closures; method callbacks (`[$o,'m']`) with reference parameters; nested
+> reference elements beyond 128 keys stay on the encrypted stack path.
+
 ## v1.3.1 — reference-parameter callbacks, exact `++/--`, dynamic properties
 
 > **(1) Exact PHP `++`/`--` semantics.** Variable increment/decrement had been lowered to

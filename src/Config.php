@@ -40,6 +40,12 @@ final class Config
         // 保留参数名（框架应用必需：路由绑定 / 依赖注入 / 命名参数按参数名匹配）
         $this->data['var_keep_params'] = $b($this->data['var_keep_params'] ?? false) ?? false;
         $this->data['str_length']    = max(0, $i($this->data['str_length']));
+        // v1.3.2 最外层变量内容编码（默认开）：把全局作用域赋值语句里的字符串
+        // 字面量拆成"常量拼接"（'pro'.'duction'）。纯编译期折叠，运行期零指令，
+        // 是最廉价的一层——没有函数调用、没有解码器、不改运行特征。
+        $this->data['var_pack']          = $b($this->data['var_pack'] ?? true) ?? true;
+        $this->data['var_pack_segments'] = max(2, min(6, $i($this->data['var_pack_segments'] ?? 3)));
+        $this->data['var_pack_min']      = max(0, min(64, $i($this->data['var_pack_min'] ?? 3)));
 
         $this->data['func_call']     = $b($this->data['func_call']) ?? false;
         $this->data['func_call_enc'] = $b($this->data['func_call_enc']) ?? false;

@@ -36,6 +36,12 @@ return [
     'class_obf'    => false,  // 类名混淆
 
     // 字符串
+    // v1.3.2 最外层变量内容编码（默认开）：全局作用域赋值右侧的字符串字面量拆成
+    // 常量拼接（'pro'.'duction'）。PHP 编译期即折叠，运行期零开销，是最廉价的一层。
+    // --no-var-pack 关闭；--var-pack-segments=N（2-6）控制每串最多拆几段。
+    'var_pack'     => true,
+    'var_pack_segments' => 3, // 每串最多拆几段（2-6）
+    'var_pack_min' => 3,      // 短于该字节数的串不拆（0=不限制）
     'str_length'   => 0,      // 字符串编码分段长度（0 = 关闭）
     'html'         => false,  // HTML 编码
     'num_enc'      => false,  // 数字编码

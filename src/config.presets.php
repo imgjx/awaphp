@@ -82,6 +82,9 @@ return [
             // 用的是旧名、调用点用的是新名，产物必然 Undefined variable）。
             ['name' => 'decoy',        'params' => ['level' => 1]],
             ['name' => 'envgate',      'params' => ['max' => 4]],
+            // v1.3.2：最外层变量内容编码（默认开）——顶层赋值的字符串拆成常量拼接，
+            // 编译期折叠、运行期零开销；必须排在 string 之前（之后明文已被编码）。
+            ['name' => 'varpack',     'params' => ['segments' => 3]],
             ['name' => 'var',          'params' => ['length' => 8]],
             ['name' => 'funcsplit',    'params' => ['level' => 1, 'max' => 32]],
             ['name' => 'number',       'params' => ['on' => true]],
@@ -105,6 +108,9 @@ return [
             ['name' => 'logic',       'params' => ['intensity' => 1]],
             ['name' => 'decoy',       'params' => ['level' => 1]],
             ['name' => 'envgate',     'params' => ['max' => 6]],
+            // v1.3.2：最外层变量内容编码（默认开）——顶层赋值的字符串拆成常量拼接，
+            // 编译期折叠、运行期零开销；必须排在 string 之前（之后明文已被编码）。
+            ['name' => 'varpack',     'params' => ['segments' => 3]],
             ['name' => 'var',          'params' => ['length' => 10]],
             ['name' => 'func',         'params' => ['length' => 12, 'call' => true, 'enc' => true]],
             ['name' => 'class',        'params' => ['on' => true]],
@@ -141,6 +147,9 @@ return [
             ['name' => 'logic',       'params' => ['intensity' => 2]],
             ['name' => 'decoy',       'params' => ['level' => 1]],
             ['name' => 'envgate',     'params' => ['max' => 8]],
+            // v1.3.2：最外层变量内容编码（默认开）——顶层赋值的字符串拆成常量拼接，
+            // 编译期折叠、运行期零开销；必须排在 string 之前（之后明文已被编码）。
+            ['name' => 'varpack',     'params' => ['segments' => 3]],
             ['name' => 'var',          'params' => ['length' => 16]],
             ['name' => 'func',         'params' => ['length' => 18, 'call' => true, 'enc' => true]],
             ['name' => 'class',        'params' => ['on' => true]],
@@ -185,6 +194,9 @@ return [
             ['name' => 'logic',       'params' => ['intensity' => 3]],
             ['name' => 'decoy',       'params' => ['level' => 2]],
             ['name' => 'envgate',     'params' => ['max' => 12]],
+            // v1.3.2：最外层变量内容编码（默认开）——顶层赋值的字符串拆成常量拼接，
+            // 编译期折叠、运行期零开销；必须排在 string 之前（之后明文已被编码）。
+            ['name' => 'varpack',     'params' => ['segments' => 3]],
             ['name' => 'var',          'params' => ['length' => 20]],
             ['name' => 'func',         'params' => ['length' => 24, 'call' => true, 'enc' => true]],
             ['name' => 'class',        'params' => ['on' => true]],
@@ -222,6 +234,9 @@ return [
             ['name' => 'logic',       'params' => ['intensity' => 3]],
             ['name' => 'decoy',       'params' => ['level' => 2]],
             ['name' => 'envgate',     'params' => ['max' => 12]],
+            // v1.3.2：最外层变量内容编码（默认开）——顶层赋值的字符串拆成常量拼接，
+            // 编译期折叠、运行期零开销；必须排在 string 之前（之后明文已被编码）。
+            ['name' => 'varpack',     'params' => ['segments' => 3]],
             ['name' => 'var',          'params' => ['length' => 20]],
             ['name' => 'func',         'params' => ['length' => 24, 'call' => true, 'enc' => true]],
             ['name' => 'class',        'params' => ['on' => true]],
@@ -262,6 +277,9 @@ return [
             ['name' => 'logic',       'params' => ['intensity' => 3, 'decoy' => true, 'fake_tail' => true, 'minify' => true]],
             ['name' => 'decoy',       'params' => ['level' => 3]],
             ['name' => 'envgate',     'params' => ['max' => 16]],
+            // v1.3.2：最外层变量内容编码（默认开）——顶层赋值的字符串拆成常量拼接，
+            // 编译期折叠、运行期零开销；必须排在 string 之前（之后明文已被编码）。
+            ['name' => 'varpack',     'params' => ['segments' => 3]],
             ['name' => 'var',          'params' => ['length' => 24]],
             ['name' => 'func',         'params' => ['length' => 28, 'call' => true, 'enc' => true]],
             ['name' => 'class',        'params' => ['on' => true]],

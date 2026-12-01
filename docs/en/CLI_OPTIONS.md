@@ -30,6 +30,9 @@ php entry.php --input=<file|dir> [--output=<file|dir>] [options]
 |------|------|
 | `--var-length=` | Length of renamed variables |
 | `--var-split=` | Number of segments to split variable values into (>1 to take effect) |
+| `--var-pack` / `--no-var-pack` | **Top-level variable content packing** (v1.3.2, **on by default**): string literals on the right side of a global-scope assignment are split into 2–6 constants joined with `.` (`$cfg='pro'.'duction';`). Folded at compile time — zero runtime instructions, no change in execution behaviour. Function/closure/arrow-function bodies, class bodies and constant-expression positions are skipped; array keys stay intact |
+| `--var-pack-segments=N` | Maximum fragments per string (2–6, default 3) |
+| `--var-pack-min=N` | Strings shorter than N bytes are left alone (default 3, 0 = no limit) |
 | `--var-keep-props` | Keep property names unchanged (mandatory for frameworks/DI/reflection/ORM that read properties by name; required by ThinkPHP 8). **On by default in all six presets since v1.1.2** |
 | `--var-keep-params` | Keep method parameter names unchanged (mandatory for frameworks that bind by parameter name or use named arguments; required by ThinkPHP 8). **On by default in all six presets since v1.1.2** |
 | `--no-var-keep-props` | Disable the above and rename properties too. **Closed code only** (pure libraries / single-file scripts / nothing extending a framework base class): frameworks reading those names silently misbehave (ThinkPHP `Model::$name` selects the table — after renaming you get `no such table`) |

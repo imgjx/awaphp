@@ -75,6 +75,12 @@ On the following syntax the compiler throws `VmUnsupported`; the upper layer `Vi
 | `goto` | No corresponding instruction |
 | Method-level reference return `$r = &$o->m()` | Function-level `$r = &g()` is supported (CALL_RR); method level falls back for that statement |
 
+> **v1.3.2**: array-literal reference elements (`[&$a[0], "k" => &$b]`) are compiled for real and write
+> through to the original storage. The operand stack normally stores values as encrypted `serialize()`
+> payloads, and `serialize()` dereferences a lone reference element — arrays that contain one are pushed
+> as plain values instead (detected via `ReflectionReference`, bounded to 128 keys), where PHP's
+> copy-on-write keeps the reference intact.
+
 > **Advice for code you want the VM to wrap**: keep function/method bodies straightforward — `for/foreach/while + if/ternary`, avoid anonymous functions and property array pushes. Reference parameters, variadics, named/spread arguments and static calls are all supported, so use them freely.
 
 ---

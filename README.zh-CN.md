@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-![Version](https://img.shields.io/badge/version-1.3.1-orange)
+![Version](https://img.shields.io/badge/version-1.3.2-orange)
 ![PHP](https://img.shields.io/badge/PHP-7.4~8.5-777BB4?logo=php&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
@@ -62,6 +62,11 @@
 - **顶层诱饵注释**（`--token-decoy=N`）：插入误导性注释（假许可证缓存、假完整性探针），干扰静态阅读。
 
 ### 字符串与数字编码
+- **最外层变量内容编码**（`--var-pack`，**默认开**）：全局作用域赋值语句右侧的字符串字面量拆成
+  2~6 段常量再拼接（`$cfg = 'pro'.'duction';`）。常量拼接由 PHP 编译期折叠，**运行期零指令**、
+  行为与原文件完全一致，是本工具里最廉价的一层。只处理最外层赋值：函数体、闭包、箭头函数、
+  类体与常量表达式位置（`const` / 形参默认值 / 属性默认值 / enum case / 属性实参）一律不碰，
+  数组键保持原样。可用 `--var-pack-segments=N`（2-6）、`--var-pack-min=N` 调整。
 - 分段 base64 编码（`--str-length`）。
 - **运行时异或装配**（`--str-xor`）：每条字符串使用独立密钥，破一条不等于破全部，抗静态扫描更强。
 - **多编码方案混合**：同一文件里 `base64_decode` / `hex2bin` / `str_rot13` / `strrev` / `strrev∘base64` 按 salt 确定性轮换，不再出现「清一色 base64」这一条正则就能批量提取的特征。

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-![Version](https://img.shields.io/badge/version-1.3.0-orange)
+![Version](https://img.shields.io/badge/version-1.3.2-orange)
 ![PHP](https://img.shields.io/badge/PHP-7.4~8.5-777BB4?logo=php&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
@@ -60,6 +60,13 @@ Design goals:
 - **Top-level decoy comments** (`--token-decoy=N`): misleading comments (fake licence cache, fake integrity probe) that pollute static reading.
 
 ### String and number encoding
+- **Top-level variable content packing** (`--var-pack`, **on by default**): string literals on the right
+  side of a global-scope assignment are split into 2–6 constant fragments joined with `.`
+  (`$cfg = 'pro'.'duction';`). PHP folds constant concatenation at compile time, so the runtime cost is
+  **zero instructions** and the artifact keeps its original behaviour — the cheapest layer in the tool.
+  It only touches top-level assignments: function bodies, closures, arrow functions, class bodies and
+  constant-expression positions (`const`, parameter/property defaults, enum cases, attributes) are never
+  rewritten, and array keys stay readable. `--var-pack-segments=N` (2–6) and `--var-pack-min=N` tune it.
 - Segmented base64 encoding (`--str-length`).
 - **Runtime XOR assembly** (`--str-xor`): every string gets its own key, so breaking one does not break the rest — much stronger against static scanning.
 - **Mixed encoding schemes**: within one file `base64_decode` / `hex2bin` / `str_rot13` / `strrev` / `strrev∘base64` rotate deterministically from the salt, so "all strings are base64" is no longer a single regex away.

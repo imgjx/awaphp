@@ -21,6 +21,8 @@ final class LayerRegistry
         'constfold', 'funcsplit', 'decoy',
         // v1.3.0：运行时环境门闩（PHP 版本 / 时间 / 反调试布尔 / 是否被 include）
         'envgate',
+        // v1.3.2：最外层变量内容编码（顶层赋值的字面量拆成常量拼接）
+        'varpack',
     ];
 
     /** 源码头/尾包裹层（shell）：按序包裹源码字符串；数组越靠后 = 越外层 */

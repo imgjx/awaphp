@@ -833,7 +833,7 @@ function __VMRUN__($__P)
     ){
         $__mcKey = substr(hash('sha256', (string)microtime(true).(string)memory_get_usage(), true), 0, 16);
 $__mcPlain=[];$__mcFlags=[];
-$__mcEnc=function($v)use(&$__mcKey,&$__mcPlain){if(is_object($v)||is_resource($v)||$v===null){$__mcPlain[]=$v;return count($__mcPlain)-1;}if(is_string($v)&&strlen($v)>4096){return ['#',$v];}if(is_array($v)&&count($v)>128){return ['#',$v];}try{$__mcs=serialize($v);}catch(\Throwable $__e){$__mcPlain[]=$v;return count($__mcPlain)-1;}$__mcn=strlen($__mcs);if($__mcn===0){return '';}return $__mcs^substr(str_repeat($__mcKey,(int)(($__mcn+15)/16)),0,$__mcn);};
+$__mcEnc=function($v)use(&$__mcKey,&$__mcPlain){if(is_object($v)||is_resource($v)||$v===null){$__mcPlain[]=$v;return count($__mcPlain)-1;}if(is_string($v)&&strlen($v)>4096){return ['#',$v];}if(is_array($v)&&count($v)>128){return ['#',$v];}try{$__mcs=serialize($v);}catch(\Throwable $__e){$__mcPlain[]=$v;return count($__mcPlain)-1;}if(is_array($v)&&count($v)<=128){$__hr=false;foreach(array_keys($v) as $__rk){if(ReflectionReference::fromArrayElement($v,$__rk)!==null){$__hr=true;break;}}if($__hr){$__mcPlain[]=$v;return count($__mcPlain)-1;}}$__mcn=strlen($__mcs);if($__mcn===0){return '';}return $__mcs^substr(str_repeat($__mcKey,(int)(($__mcn+15)/16)),0,$__mcn);};
 $__mcDec=function($v)use(&$__mcKey){if(is_object($v)||is_resource($v)||$v===null){return $v;}$__mcn=strlen($v);if($__mcn===0){return false;}return unserialize($v^substr(str_repeat($__mcKey,(int)(($__mcn+15)/16)),0,$__mcn));};
 $__stack=[];$__mcFlags=[];
 foreach($__init as $__iv){$__e=$__mcEnc($__iv);$__stack[]=$__e;$__mcFlags[]=is_int($__e)?1:(is_array($__e)?2:0);}
