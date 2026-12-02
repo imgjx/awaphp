@@ -185,6 +185,15 @@ final class DecoyBranches
                         || preg_match('/^\$_(SERVER|GET|POST|FILES|COOKIE|SESSION|ENV|REQUEST)$/', $nm)) {
                         return null;
                     }
+                    // v1.3.2：`$v` 紧跟 `(`（`$f(2)` / `$arr[0](...)`）是函数/闭包/可调用
+                    // 对象调用，可能有副作用（`use (&$x)` 引用捕获 / 引用参数 / 改全局）。
+                    // realBranch 会先 `$nv=$v;` 拷旧值再执行调用，副作用顺序被打乱，
+                    // 输出静默变化（原生 5|5 → 5|3）。含调用的语句不包诱饵。
+                    $nx = Parser::nextSignificant($tokens, $i);
+                    if ($nx > 0 && $nx < $e && !Parser::isToken($tokens[$nx])
+                        && Parser::text($tokens[$nx]) === '(') {
+                        return null;
+                    }
                     $vars[$nm] = $nm;
                     continue;
                 }
@@ -366,7 +375,14 @@ final class DecoyBranches
             // v1.2.8：新增恒真/恒假派生式，提升诱饵分支多样性（全部对标量安全、恒真/恒假成立）
             ['strlen((string)(' . $probeVar . ' ?? \'\'))*2', $d . '%2===0', $d . '%2===1'],
             ['crc32((string)(' . $probeVar . ' ?? \'\'))|0', $d . '===intval(' . $d . ')', $d . '!==intval(' . $d . ')'],
-            ['(int)(' . $probeVar . ' ?? 0)+0', $d . '<PHP_INT_MAX', $d . '===PHP_INT_MAX'],
+            // v1.3.3 修正：旧式 `$d < PHP_INT_MAX` **不是**结构恒真 ——
+            // $d 由 `(int)($userVar ?? 0) + 0` 派生，而用户的变量值**恰好**等于
+            // PHP_INT_MAX 时（(int)('9223372036854775807') 就是），`<` 为假 →
+            // 真分支被跳过，走进诱饵分支输出假值。窄，但真实。
+            // 现改为「任意 int 恒满足」的边界式：$d 恒为 int（(int) 强转 + 0），
+            // 故 `$d <= PHP_INT_MAX` 恒真、`$d > PHP_INT_MAX` 恒假 ——
+            // 与 $d 的具体取值完全无关。
+            ['(int)(' . $probeVar . ' ?? 0)+0', $d . '<=PHP_INT_MAX', $d . '>PHP_INT_MAX'],
             ['strlen((string)(' . $probeVar . ' ?? \'\'))^0', $d . '>=0&&' . $d . '<1000000000', $d . '<0'],
             // ————————————————————————————————————————————————————————————————
             // v1.2.9：新一类「看似环境/业务校验」的恒真条件——把运行时环境探测伪装成
@@ -380,8 +396,13 @@ final class DecoyBranches
             //    存在的扩展名——extension_loaded 对未加载扩展恒返回 false，故 $d===0 恒真。
             //    静态上是"检测调试扩展"的反调试形态，运行期恒走真分支（零语义影响）。
             ['(int)extension_loaded(\'awa_dbg_' . substr(md5((string) $rng->nextInt(0, 0x7fffffff)), 0, 10) . '\')', $d . '===0', $d . '===1'],
-            // 3) 时间是否在 1990~2025 的某一天之后：(int)date('Y') 恒 > 该年份。
-            ['(int)date(\'Y\')', $d . '>' . $rng->nextInt(1990, 2025), $d . '<1980'],
+            // 3) v1.3.3 修正：旧式 `(int)date('Y') > 1990..2025` **绑定墙钟** ——
+            // 阈值最大可取 2025，任何系统时钟早于该阈值（测试机、容器快照、
+            // 客户服务器时间没同步）→ 条件为假 → 走进诱饵分支输出假值。
+            // 这是定时炸弹，且直接违背本节"恒真性由表达式结构保证"的自定规则。
+            // 现改为结构恒真：`(int)date('Y')` 恒 ≥ 1（年份不可能为 0/负），
+            // 故 `$d >= 1` 恒真、`$d < 1` 恒假 —— 与墙钟读数无关。
+            ['(int)date(\'Y\')', $d . '>=1', $d . '<1'],
             // 4) 各种"可预测"的现实恒真式——看着像环境断言，实则永真。
             ['PHP_INT_SIZE', $d . '>=4', $d . '<4'],
             ['strlen(PHP_VERSION)', $d . '>0', $d . '===0'],

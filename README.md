@@ -6,7 +6,7 @@
 ![PHP](https://img.shields.io/badge/PHP-7.4~8.5-777BB4?logo=php&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-> A `tokenizer`-based PHP source obfuscator and runtime protector: it rewrites readable PHP into a form that is **semantically identical, still runnable, and extremely hard to reverse statically**.
+> A **VMP (virtual-machine protection)** PHP obfuscator that needs **no PHP extension**: readable source is compiled into custom bytecode and executed by an interpreter embedded in the artifact, yielding a form that is **semantically identical, still runnable, and extremely hard to reverse statically**.
 
 Every artifact passes `php -l`, and **the runtime output is byte-for-byte identical to the original**. The goal is to raise the cost of reverse engineering, never to change program behaviour.
 

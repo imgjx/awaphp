@@ -31,6 +31,7 @@ declare(strict_types=1);
 if (!class_exists('ConstEval', false)) {
     require_once __DIR__ . '/../Support/ConstEval.php';
 }
+require_once __DIR__ . '/../Support/PhpLiteral.php';
 
 final class ConstFolder
 {
@@ -430,17 +431,37 @@ final class ConstFolder
     private function numVal(string $txt)
     {
         $txt = str_replace('_', '', $txt);
-        if (preg_match('/^0[xX][0-9a-fA-F]+$/', $txt)) {
-            return intval($txt, 16);
+        if ($txt === '') {
+            return null;
         }
-        if (preg_match('/^0[bB][01]+$/', $txt)) {
-            return intval(substr($txt, 2), 2);
+        // 进制前缀。hexdec/bindec/octdec 在超出 int 位宽时返回 float —— 据此识别越界，
+        // 绝不能让 intval() 把 `0xFFFFFFFFFFFFFFFF` 饱和成 PHP_INT_MAX（原生是 float）。
+        if (preg_match('/^0[xX]([0-9a-fA-F]+)$/', $txt, $m)) {
+            $v = hexdec($m[1]);
+            return is_int($v) ? $v : null;
         }
-        if (preg_match('/^0[oO][0-7]+$/', $txt)) {
-            return intval(substr($txt, 2), 8);
+        if (preg_match('/^0[bB]([01]+)$/', $txt, $m)) {
+            $v = bindec($m[1]);
+            return is_int($v) ? $v : null;
+        }
+        if (preg_match('/^0[oO]([0-7]+)$/', $txt, $m)) {
+            $v = octdec($m[1]);
+            return is_int($v) ? $v : null;
+        }
+        // `0` 前缀是【八进制】：0174 = 124。is_numeric() 会把它当十进制读成 174，
+        // 折叠 `017+1` 得到 18（原生 16）—— 又是一处静默改值，必须先拦下来。
+        if (preg_match('/^0[0-7]+$/', $txt)) {
+            $v = octdec($txt);
+            return is_int($v) ? $v : null;
+        }
+        // 纯十进制：用字符串回写比对识别越界（9223372036854775808 原生是 float）
+        if (preg_match('/^(0|[1-9][0-9]*)$/', $txt)) {
+            $v = (int) $txt;
+            return (string) $v === $txt ? $v : null;
         }
         if (is_numeric($txt)) {
-            return strpos($txt, '.') !== false || stripos($txt, 'e') !== false ? (float) $txt : (int) $txt;
+            $v = (float) $txt;
+            return is_finite($v) ? $v : null;
         }
         return null;
     }
@@ -450,10 +471,12 @@ final class ConstFolder
         $q = $raw[0];
         $body = substr($raw, 1, -1);
         if ($q === "'") {
-            return str_replace(["\\\\", "\\'"], ["\\", "'"], $body);
+            return PhpLiteral::decodeSingle($body);
         }
-        // 双引号：只接受无插值的简单串（含 \n \t \\ \" 等基本转义）
-        return stripcslashes($body);
+        // 双引号：只接受无插值的简单串（含 \n \t \\ \" 等基本转义）。
+        // 用 PhpLiteral 而非 stripcslashes —— 后者会把未知转义 `\d \w \s \/` 的
+        // 反斜杠丢掉（正则模式串 `"/\d+/"` 变 `"/d+/"`），静默改坏语义。
+        return PhpLiteral::decodeDouble($body) ?? $body;
     }
 
     /** 由结果值构造字面量 token（继承被替换区间的行号）。 */

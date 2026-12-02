@@ -25,6 +25,8 @@ if (!defined('T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG')) { define('T_AMPERSAND
 if (!defined('T_COALESCE')) { define('T_COALESCE', 400); }
 
 
+require_once __DIR__ . '/../Support/PhpLiteral.php';
+
 // —— VM 编译器碎片（主体拆分，行为等价）——
 require_once __DIR__ . '/Parts/VmDeclTrait.php';
 require_once __DIR__ . '/Parts/VmStmtTrait.php';

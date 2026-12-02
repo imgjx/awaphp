@@ -79,9 +79,17 @@ final class NumberEncoder
                 continue;
             }
             if ($tok[0] === T_LNUMBER) {
-                $tokens[$i][1] = $this->encodeInt($this->parseInt($tok[1]), $rand);
+                $v = $this->parseInt($tok[1]);
+                if ($v === null) {
+                    continue; // 超出 int 范围 / 无法安全求值：原样保留，宁可不混淆也不能改值
+                }
+                $tokens[$i][1] = $this->encodeInt($v, $rand);
             } elseif ($tok[0] === T_DNUMBER) {
-                $tokens[$i][1] = $this->encodeFloat($this->parseFloat($tok[1]), $rand);
+                $v = $this->parseFloat($tok[1]);
+                if ($v === null) {
+                    continue;
+                }
+                $tokens[$i][1] = $this->encodeFloat($v, $rand);
             }
         }
         $this->logger->debug('数字编码：数字常量已改写');
@@ -127,24 +135,57 @@ final class NumberEncoder
         return $forms[$rand->int(count($forms))];
     }
 
-    /** 正确解析整数字面量（支持十进制、0x 十六进制、0b 二进制、0 前缀八进制） */
-    private function parseInt(string $text): int
+    /**
+     * 正确解析整数字面量。支持：
+     *   十进制 / 数字分隔符（1_000_000，PHP 7.4+）/ 0x 十六进制 /
+     *   0b 二进制 / 0o 八进制（PHP 8.1+）/ 0 前缀八进制（017）。
+     *
+     * 早先的实现直接 `(int) $text`，对三类合法字面量会**静默改值**：
+     *   `0o777`      → (int)"0o777"  = 0     （原生 511）
+     *   `1_000_000`  → (int)"1_000_0… = 1     （原生 1000000）
+     *   `017`        → (int)"017"    = 17    （原生 15）
+     * 越界字面量（`9223372036854775808`、`0xFFFFFFFFFFFFFFFF`）在 PHP 里是 float，
+     * 强转 int 会饱和成 PHP_INT_MAX —— 同样必须放弃编码而不是猜。
+     *
+     * @return int|null null = 无法精确求值，调用方应原样保留 token
+     */
+    private function parseInt(string $text): ?int
     {
-        $text = trim($text);
-        if (strlen($text) > 2 && (str_starts_with($text, '0x') || str_starts_with($text, '0X'))) {
-            return (int) hexdec(substr($text, 2));
+        $t = str_replace('_', '', trim($text));
+        if ($t === '') {
+            return null;
         }
-        if (strlen($text) > 2 && (str_starts_with($text, '0b') || str_starts_with($text, '0B'))) {
-            return (int) bindec(substr($text, 2));
+        if (preg_match('/^0[xX]([0-9a-fA-F]+)$/', $t, $m)) {
+            $v = hexdec($m[1]);
+            return is_int($v) ? $v : null; // 超出 int 位宽时 hexdec 返回 float
         }
-        if (strlen($text) > 1 && $text[0] === '0' && ctype_digit($text)) {
-            return (int) octdec($text);
+        if (preg_match('/^0[bB]([01]+)$/', $t, $m)) {
+            $v = bindec($m[1]);
+            return is_int($v) ? $v : null;
         }
-        return (int) $text;
+        if (preg_match('/^0[oO]([0-7]+)$/', $t, $m)) {
+            $v = octdec($m[1]);
+            return is_int($v) ? $v : null;
+        }
+        if (preg_match('/^0[0-7]+$/', $t)) {
+            $v = octdec($t);
+            return is_int($v) ? $v : null;
+        }
+        if (!preg_match('/^(0|[1-9][0-9]*)$/', $t)) {
+            return null;
+        }
+        $v = (int) $t;
+        // 十进制越界：(int) 会饱和，用字符串回写比对来识别
+        return (string) $v === $t ? $v : null;
     }
 
-    private function parseFloat(string $text): float
+    /**
+     * 解析浮点字面量（去除数字分隔符后交给 PHP 自己的 strtod，与原生同精度）。
+     * 非有限值（`1e400` → INF）放弃编码：`INF` 参与乘加会污染常量折叠。
+     */
+    private function parseFloat(string $text): ?float
     {
-        return (float) $text;
+        $v = (float) str_replace('_', '', trim($text));
+        return is_finite($v) ? $v : null;
     }
 }

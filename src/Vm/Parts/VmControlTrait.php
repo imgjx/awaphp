@@ -560,7 +560,9 @@ trait VmControlTrait
     private function constTokenText(array $tok): string
     {
         if ($tok[0] === T_CONSTANT_ENCAPSED_STRING) {
-            return stripcslashes(substr($tok[1], 1, -1));
+            // 用 PhpLiteral 而非 stripcslashes：后者对未知转义（`\d \w \s \/`）会丢反斜杠，
+            // 使 `["/\d+/" => ...]` 的键从 `/\d+/` 变成 `/d+/`，查表静默失配。
+            return PhpLiteral::decode((string) $tok[1]) ?? substr((string) $tok[1], 1, -1);
         }
         return (string) $tok[1];
     }
@@ -916,7 +918,8 @@ trait VmControlTrait
         $level = 1;
         if ($c->is(T_LNUMBER)) {
             $lt = $c->next();
-            $lv = is_array($lt) ? (int) $lt[1] : 1;
+            // 层级字面量也可能带数字分隔符（`break 1_0;`），(int) 直转会只取到 "1"
+            $lv = is_array($lt) ? (int) str_replace('_', '', (string) $lt[1]) : 1;
             if ($lv > 0) {
                 $level = $lv;
             }

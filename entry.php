@@ -10,7 +10,7 @@ declare(strict_types=1);
 
 // ============ 工具信息配置区 ============
 define('OBFUSCATOR_NAME',    '嗷呜awaのphp混淆器');
-define('OBFUSCATOR_VERSION', '1.3.2');
+define('OBFUSCATOR_VERSION', '1.3.3');
 define('OBFUSCATOR_AUTHOR',  'awa');
 
 // ============ 加载核心库 ============
@@ -26,6 +26,7 @@ foreach ([
     'src/Support/DeclareHoist.php',
     'src/Support/ConstExprScan.php',
     'src/Support/Utf8.php',
+    'src/Support/PhpLiteral.php',
     'src/Confrontation/ConfrontRng.php',
     'src/Support/DynamicSymbols.php',
     'src/Logger.php',
@@ -34,6 +35,7 @@ foreach ([
     'src/Support/LoopScanTrait.php',
     'src/Config.php',
     'src/Parser.php',
+    'src/Support/ExprEval.php',
     'src/Validator.php',
     'src/ShellProtector.php',
     'src/Obfuscator.php',

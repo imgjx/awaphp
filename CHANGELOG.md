@@ -1,3 +1,81 @@
+## v1.3.3 — real zero-eval build, dynamic gates in method bodies, VM loop fix
+
+> **(1) Real zero-`eval` build.** The build step no longer evaluates *any* user-supplied
+> source through PHP's `eval()`. A static scan of `src/` (`token_get_all`, looking for the
+> `T_EVAL` token) now finds exactly one `eval` — the one inside `src/Vm/runtime.php`, which
+> is emitted **into the artifact** and runs on the customer's machine, not in the builder.
+> An online obfuscator that `eval`s uploaded source is a free webshell injector; this
+> release closes that class of attack entirely. A self-contained parser + evaluator
+> (`src/Support/ExprEval.php`, `src/Support/PhpLiteral.php`) now handles every expression
+> the build-time constant folder / logic verifier needs, verified by differential tests
+> against native PHP (74 directed cases + 6000 randomized, zero divergence).
+>
+> **(2) `EnvGate` no longer degrades into a compile-time constant inside methods.** The old
+> `buildGate()` used a dynamic probe only at depth 0; inside a function/method/closure it
+> emitted `((PHP_VERSION_ID>>8)^$k)&1` — a compile-time constant folded to `if(true)` by
+> `php -l` and any static analyser. Since real framework code (controllers, services,
+> models) lives almost entirely in methods, only a handful of top-level `echo`s got the
+> dynamic gate. A precise `functionScopeMap()` now distinguishes method bodies from
+> top-level nested blocks, and method bodies use `((int)hrtime(true)^$k)&1` — a monotonic
+> nanosecond clock probed at runtime, different on every evaluation.
+>
+> **(3) Two `DecoyBranches` "always-true" conditions were not.** The code promised truth
+> guaranteed by expression structure, independent of any local value. In practice one
+> compared `(int)date('Y')` against a salt-chosen threshold up to 2025 — a machine with a
+> clock before that (container snapshot, unsynced server) took the decoy branch and
+> emitted a fake value; the other used `PHP_INT_MAX < PHP_INT_MAX` (false when the
+> echoed value is exactly `PHP_INT_MAX`). Both are now structurally true (`>=1` / `<1`,
+> `<=PHP_INT_MAX` / `>PHP_INT_MAX`).
+>
+> **(4) `transformRange` lost context on recursion.** `tryUnaryNot` / `tryCompare` /
+> `tryBool` re-entered with `transformNumbers=false` and a fresh `LogicCtx()`, dropping
+> the `const` / `declare` / name-reference state of the original position — a latent
+> `const X = ...` corruption waiting for someone to enable number rewriting in recursion.
+> `constCtxPositions()` now emits per-position context flags, `sliceCtx()` carries them
+> into every recursive slice, and recursion runs with `transformNumbers=true` safely.
+>
+> **(5) Logic rewrites are NAN-safe and short-circuit-preserving.** `>` / `>=` now swap
+> operands before the `<=>`-based rewrite (NAN <=> x is always 1, unlike NAN > x — the old
+> form was not equivalent for NAN); `&&` / `||` now use ternary forms that keep PHP's
+> short-circuit behaviour. `verifyExpr()` samples include NAN / INF / -INF so these
+> invariants are regression-covered.
+>
+> **(6) VM: bare block + infinite loop no longer hangs the artifact.** A bare `{ ... }`
+> block whose content starts with `{`, inside a `for(;;)` / `while(true)` loop, caused
+> `Cursor::untilMatchBrace()` to consume one `{` too many and leave the outer `}` in the
+> stream — `compileIf()` then dropped the whole `else` branch, so its `break` vanished
+> and the artifact spun forever. `untilMatchBrace()` now has an explicit contract (the
+> caller consumes the opening `{`) and the two callers that relied on the old implicit
+> consumption were updated. This was a pre-existing v1.3.2 defect triggered by the
+> `decoy` + `statemachine` + `shell:vm` combination (ultra, salt-dependent).
+>
+> Also fixed: unknown string escapes (`\d`, `\w`, Windows paths) decoded through
+> `stripcslashes()` are now handled by a strict `PhpLiteral` decoder; numeric literals
+> with `_` / `0o` / legacy octal in the zero-eval constant folder; `break N` with `_`
+> separators; and a statement-level fallback boundary space after `T_OPEN_TAG`.
+>
+> ## Test results
+>
+> New `tests/v133_bugs.php` — 34 assertions for gates 9/10/11 and build-time zero-eval;
+> `tests/v133_fixes.php` — 18 assertions for zero-eval expression semantics and name-ref
+> protection. All green on PHP 8.3:
+>
+> | suite | result |
+> |---|---|
+> | `run_tests` | 55 / 55 |
+> | `logic_smoke` | 60 / 60 |
+> | `v132_features` | 42 / 42 |
+> | `v133_bugs` | 34 / 34 |
+> | `v133_fixes` | 18 / 18 |
+> | `vm_selfcheck` | 12 / 12 |
+> | `vm_smoke`, `vm_comprehensive` | all green |
+>
+> ## Upgrading
+>
+> No configuration changes required. One known limitation (pre-existing, v1.3.2): in VM
+> presets (high/max/ultra), a value written via `$GLOBALS['k']` then read as bare `$k` in
+> the same request does not sync — use `global $k` or read back via `$GLOBALS['k']`.
+
 # 更新日志（CHANGELOG）
 
 ## v1.3.2 — top-level variable packing, mbstring-free builds, reference semantics

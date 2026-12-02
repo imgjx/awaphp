@@ -26,6 +26,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../Parser.php';
+require_once __DIR__ . '/PhpLiteral.php';
 
 final class ConstEval
 {
@@ -729,12 +730,33 @@ final class ConstEval
     private static function numVal(string $txt): int|float|null
     {
         $txt = str_replace('_', '', $txt);
-        if (preg_match('/^0[xX][0-9a-fA-F]+$/', $txt)) { return intval($txt, 16); }
-        if (preg_match('/^0[bB][01]+$/', $txt)) { return intval(substr($txt, 2), 2); }
-        if (preg_match('/^0[oO][0-7]+$/', $txt)) { return intval(substr($txt, 2), 8); }
+        if ($txt === '') {
+            return null;
+        }
+        if (preg_match('/^0[xX]([0-9a-fA-F]+)$/', $txt, $m)) {
+            $v = hexdec($m[1]);
+            return is_int($v) ? self::safeScalar($v) : null;
+        }
+        if (preg_match('/^0[bB]([01]+)$/', $txt, $m)) {
+            $v = bindec($m[1]);
+            return is_int($v) ? self::safeScalar($v) : null;
+        }
+        if (preg_match('/^0[oO]([0-7]+)$/', $txt, $m)) {
+            $v = octdec($m[1]);
+            return is_int($v) ? self::safeScalar($v) : null;
+        }
+        // `0` 前缀八进制（017 = 15）：is_numeric 按十进制读会静默改值
+        if (preg_match('/^0[0-7]+$/', $txt)) {
+            $v = octdec($txt);
+            return is_int($v) ? self::safeScalar($v) : null;
+        }
+        if (preg_match('/^(0|[1-9][0-9]*)$/', $txt)) {
+            $v = (int) $txt;
+            return (string) $v === $txt ? self::safeScalar($v) : null;
+        }
         if (is_numeric($txt)) {
-            $v = strpos($txt, '.') !== false || stripos($txt, 'e') !== false ? (float) $txt : (int) $txt;
-            return self::safeScalar($v);
+            $v = (float) $txt;
+            return is_finite($v) ? self::safeScalar($v) : null;
         }
         return null;
     }
@@ -744,14 +766,12 @@ final class ConstEval
         $q = $raw[0] ?? '';
         $body = substr($raw, 1, -1);
         if ($q === "'") {
-            return str_replace(["\\\\", "\\'"], ["\\", "'"], $body);
+            return PhpLiteral::decodeSingle($body);
         }
         if ($q === '"') {
-            // 只接受无插值的简单双引号串（无 $、无 {）；否则放弃
-            if (str_contains($body, '$') || str_contains($body, '{')) {
-                return null;
-            }
-            return stripcslashes($body);
+            // 只接受无插值的简单双引号串；用 PhpLiteral 而非 stripcslashes ——
+            // 后者会把未知转义 `\d \w \s \/` 的反斜杠丢掉（正则/路径串被静默改坏）。
+            return PhpLiteral::decodeDouble($body);
         }
         return null;
     }

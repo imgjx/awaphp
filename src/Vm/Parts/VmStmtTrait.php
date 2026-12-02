@@ -454,7 +454,7 @@ trait VmStmtTrait
                     $level = 1;
                     $nx = Parser::nextSignificant($tokens, $i);
                     if ($nx >= 0 && is_array($tokens[$nx]) && $tokens[$nx][0] === T_LNUMBER) {
-                        $level = max(1, (int) $tokens[$nx][1]);
+                        $level = max(1, (int) str_replace('_', '', (string) $tokens[$nx][1]));
                     }
                     if ($level > $loops) {
                         return true;

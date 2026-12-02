@@ -27,6 +27,89 @@ declare(strict_types=1);
 final class ConstExprScan
 {
     /**
+     * 返回"名字引用型字符串字面量"的下标集合（这些下标**禁止**改写成解码表达式）。
+     *
+     * 有两类字符串不是"数据值"，而是**变量名的语义引用**：
+     *
+     *   1. `$GLOBALS['x']` 的键 —— 语义等价于变量 `$x`（读写同一个全局）。
+     *   2. `compact('x', 'y')` 的参数 —— 按名字捡起变量 `$x` / `$y`。
+     *
+     * 一旦某个编码层把 `'x'` 改成 `base64_decode('eA==')`，后续的**变量重命名层**就
+     * 认不出这是个名字引用：它会把 `$x` 改名成 `$_ab12`，却不动这个已经是表达式的键，
+     * 于是 `$GLOBALS['x'] = 42` 与 `echo $x` 彻底脱钩——产物 php -l 干净、运行不报错，
+     * 只是值丢了（v1.3.2 实测：low/mid/high 的 `$GLOBALS` 双向同步全部静默失效）。
+     *
+     * 所以这类字符串必须原样保留，让变量层能按字面量键正确建立"改名排除表"。
+     *
+     * @param array<int,mixed> $tokens
+     * @return array<int,true>
+     */
+    public static function nameRefIndices(array $tokens): array
+    {
+        $out = [];
+        $n = count($tokens);
+        for ($i = 0; $i < $n; $i++) {
+            $tok = $tokens[$i];
+            if (!is_array($tok)) {
+                continue;
+            }
+            // $GLOBALS['x'] 的第一个下标键
+            if ($tok[0] === T_VARIABLE && $tok[1] === '$GLOBALS') {
+                $br = self::nextSig($tokens, $i);
+                if ($br >= 0 && is_string($tokens[$br]) && $tokens[$br] === '[') {
+                    $key = self::nextSig($tokens, $br);
+                    if ($key >= 0 && is_array($tokens[$key])
+                        && $tokens[$key][0] === T_CONSTANT_ENCAPSED_STRING) {
+                        $out[$key] = true;
+                    }
+                }
+                continue;
+            }
+            // compact('x', 'y', ...) 的字符串参数
+            if ($tok[0] === T_STRING && strcasecmp((string) $tok[1], 'compact') === 0) {
+                $p = self::nextSig($tokens, $i);
+                if ($p < 0 || !is_string($tokens[$p]) || $tokens[$p] !== '(') {
+                    continue;
+                }
+                $depth = 0;
+                for ($j = $p; $j < $n; $j++) {
+                    $t = $tokens[$j];
+                    if (is_string($t)) {
+                        if ($t === '(') {
+                            $depth++;
+                        } elseif ($t === ')') {
+                            $depth--;
+                            if ($depth === 0) {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    // 数组形态 compact(['x','y'])：内层字符串同样是名字引用
+                    if (is_array($t) && $t[0] === T_CONSTANT_ENCAPSED_STRING) {
+                        $out[$j] = true;
+                    }
+                }
+            }
+        }
+        return $out;
+    }
+
+    /** 下一个有效 token 的下标（跳过空白与注释） */
+    private static function nextSig(array $tokens, int $i): int
+    {
+        $n = count($tokens);
+        for ($j = $i + 1; $j < $n; $j++) {
+            $t = $tokens[$j];
+            if (is_array($t) && in_array($t[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                continue;
+            }
+            return $j;
+        }
+        return -1;
+    }
+
+    /**
      * 返回"处于常量表达式上下文"的字符串字面量下标集合（这些下标禁止改写）。
      *
      * @param array<int,mixed> $tokens
@@ -169,6 +252,11 @@ final class ConstExprScan
                 $prevArr = $isArr;
                 $prevType = $type;
             }
+        }
+        // 名字引用型字符串（$GLOBALS['x'] 键 / compact('x') 参数）同样禁止编码：
+        // 它们不是数据值而是变量名，编码后变量重命名层就认不出、改坏语义。
+        foreach (self::nameRefIndices($tokens) as $k => $v) {
+            $safe[$k] = true;
         }
         return $safe;
     }

@@ -368,7 +368,14 @@ final class Cursor
     }
 
     /**
-     * 从当前位置（应位于 '{' 之后）匹配到右大括号，返回【内部】token。
+     * 从当前位置（应位于 '{' **之后**）匹配到右大括号，返回【内部】token。
+     *
+     * 契约（v1.3.3 修正）：本方法**不再自行消费**开头的 '{'——调用方必须先
+     * 消费掉它（expect('{') / next()）。历史实现开头带
+     * `if ($this->is('{')) { $this->next(); }`，于是当【块内容以 '{' 开头】
+     * （裸块嵌套，如 `if (c) { { ... } } else { break; }`）时多消费了一层
+     * '{'、却少匹配一层 '}'，把外层 '}' 遗留到流中 → compileIf 的 else 分支
+     * 被整体丢弃（break 消失）→ 产物运行期死循环。
      *
      * 插值修正："{$expr}" 的起始是数组 token T_CURLY_OPEN（文本 "{"），
      * 闭合却是裸字符 '}'——若只数字符 '{'/'}'，插值串的闭合括号会被
@@ -379,10 +386,6 @@ final class Cursor
      */
     public function untilMatchBrace(): array
     {
-        // 当前应为 '{'
-        if ($this->is('{')) {
-            $this->next();
-        }
         $out = [];
         $depth = 1;
         while (!$this->eof()) {

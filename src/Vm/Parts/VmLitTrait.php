@@ -656,27 +656,46 @@ trait VmLitTrait
     // ========================================================================
     // 工具
     // ========================================================================
-    private function parseNumber(string $text): int
+    /**
+     * 整数字面量 → 值。
+     *
+     * 两处必须小心，否则产物不报错、只是算错：
+     *   1) 数字分隔符（`1_000_000`，PHP 7.4+）：tokenizer 原样保留下划线，
+     *      不去掉的话 `(int)` 只取到前缀 "1"（倍数级错值）；
+     *   2) 超出 int 位宽的字面量（`9223372036854775808` / `0xFFFFFFFFFFFFFFFF`）
+     *      在 PHP 里是 **float**，`(int)` 会饱和成 PHP_INT_MAX —— 这里返回 float，
+     *      与原生同值。
+     *
+     * @return int|float
+     */
+    private function parseNumber(string $text)
     {
-        $text = trim($text);
-        // 数字字面量分隔符（PHP 7.4+）：tokenizer 原样保留下划线，
-        // 1_000_000 必须剔除后再解析，否则 (int) 转换只取到 "1"。
-        $text = str_replace('_', '', $text);
-        if (strlen($text) > 2 && (stripos($text, '0x') === 0)) {
-            return (int) base_convert(substr($text, 2), 16, 10);
+        $text = str_replace('_', '', trim($text));
+        if ($text === '') {
+            return 0;
         }
-        if (strlen($text) > 2 && (stripos($text, '0b') === 0)) {
-            return (int) base_convert(substr($text, 2), 2, 10);
+        if (strlen($text) > 2 && stripos($text, '0x') === 0) {
+            $v = hexdec(substr($text, 2));
+            return is_int($v) ? $v : (float) $v;
         }
-        // 八进制 0o 前缀（PHP 8.1+）：必须在「0 前缀八进制」之前判，
-        // 否则 "0o17" 的 ctype_digit 为假虽不误判，但明确分支更稳。
-        if (strlen($text) > 2 && (stripos($text, '0o') === 0)) {
-            return (int) base_convert(substr($text, 2), 8, 10);
+        if (strlen($text) > 2 && stripos($text, '0b') === 0) {
+            $v = bindec(substr($text, 2));
+            return is_int($v) ? $v : (float) $v;
+        }
+        // 八进制 0o 前缀（PHP 8.1+）：必须在「0 前缀八进制」之前判
+        if (strlen($text) > 2 && stripos($text, '0o') === 0) {
+            $v = octdec(substr($text, 2));
+            return is_int($v) ? $v : (float) $v;
         }
         // 八进制：0 前缀且全为 0-7（NumberEncoder 会生成 0ddd 形式，必须正确解析，
         // 否则 036 会被当成十进制 36，造成静默错值）
         if (strlen($text) > 1 && $text[0] === '0' && ctype_digit($text)) {
-            return (int) base_convert(substr($text, 1), 8, 10);
+            $v = octdec($text);
+            return is_int($v) ? $v : (float) $v;
+        }
+        if (preg_match('/^(0|[1-9][0-9]*)$/', $text)) {
+            $v = (int) $text;
+            return (string) $v === $text ? $v : (float) $text;
         }
         return (int) $text;
     }

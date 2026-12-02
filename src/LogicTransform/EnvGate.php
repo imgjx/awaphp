@@ -109,17 +109,21 @@ final class EnvGate
         $prologue = $this->tokenizeFragment($this->buildPrologue());
 
         // ---- 语句切分（只按圆括号深度定界，排除 for/declare 头里的分号）----
+        // v1.3.3（bug 9）：同时记录每条语句**是否位于函数/方法/闭包体内**
+        // （精确判定见 functionScopeMap()；brace 深度不足以区分
+        //   "顶层嵌套块"（文件作用域，文件级探针可见）与"方法体"（探针不可见））。
+        $fnScope = $this->functionScopeMap($tokens);
         $stmts = [];
         $paren = 0;
         $brace = 0;
         $start = -1;
-        $startDepth = 0;
+        $startInFn = false;
         for ($i = 0; $i < $n; $i++) {
             $t = $tokens[$i];
             $txt = Parser::text($t);
             if ($start < 0 && !Parser::isWhitespaceOrComment($t)) {
                 $start = $i;
-                $startDepth = $brace;
+                $startInFn = ($fnScope[$i] ?? 0) > 0;
             }
             if ($txt === '(') {
                 $paren++;
@@ -141,7 +145,7 @@ final class EnvGate
             }
             if ($paren === 0 && $txt === ';') {
                 if ($start >= 0 && $start > $ins) {
-                    $stmts[] = [$start, $i, $startDepth];
+                    $stmts[] = [$start, $i, $startInFn];
                 }
                 $start = -1;
             }
@@ -150,7 +154,7 @@ final class EnvGate
         // ---- 逐条尝试包门闩 ----
         $replace = [];
         $gates = 0;
-        foreach ($stmts as [$s, $e, $depth]) {
+        foreach ($stmts as [$s, $e, $inFn]) {
             if ($gates >= $this->maxGates) {
                 break;
             }
@@ -158,7 +162,7 @@ final class EnvGate
             if ($info === null) {
                 continue;
             }
-            $code = $this->buildGate($info, $depth);
+            $code = $this->buildGate($info, $inFn);
             $frag = $this->tokenizeFragment($code);
             if ($frag === []) {
                 continue;
@@ -355,6 +359,15 @@ final class EnvGate
                         return null;
                     }
                     $vars[$nm] = $nm;
+                    // v1.3.2：若该变量紧跟 `(`（`$f(2)` / `$arr[0](...)`），是函数/闭包/
+                    // 可调用对象调用——可能有副作用（引用捕获 `use (&$x)` / 引用参数 / 改全局）。
+                    // else 支会 `$tmp=$a;` 先拷旧值、再执行调用，副作用顺序被打乱，
+                    // 输出静默变化（原生 5|5 → 5|3）。含调用的语句不包门闩。
+                    $nx = Parser::nextSignificant($tokens, $i);
+                    if ($nx > 0 && $nx < $e && !Parser::isToken($tokens[$nx])
+                        && Parser::text($tokens[$nx]) === '(') {
+                        return null;
+                    }
                     continue;
                 }
                 if (in_array($tid, [
@@ -403,16 +416,110 @@ final class EnvGate
     }
 
     /**
-     * 构造门闩。$depth 为语句所在的 `{` 深度：
-     *   0 → 顶层，探针变量在作用域内，用「计数器 + 全探针」动态形态；
-     *   >0 → 函数/方法体内，探针变量不在作用域，改用常量形态（版本 + salt 常量）。
+     * 逐 token 标注「是否位于函数/方法/闭包体内」。
+     *
+     * v1.3.3（bug 9）：旧代码用 `$depth`（`{` 计数）区分"顶层"与"方法体"，
+     * 但两者语义完全不同：
+     *   - `{` 深度 0        → 文件作用域，文件级探针变量可见；
+     *   - `{` 深度 > 0      → **可能是**方法体，**也可能**只是顶层的一个
+     *                         `if { ... }` / `while { ... }` 嵌套块 ——
+     *                         后者同样处于文件作用域，探针变量照样可见。
+     * 用 brace 深度一刀切，会把顶层嵌套块误判成"方法体"（白白丢掉动态探针），
+     * 更糟的是把真正的方法体误判成"顶层"（那会在方法体里引用文件作用域变量 →
+     * 未定义变量警告 + 条件恒为某个错值）。
+     *
+     * 本方法按 PHP 语义精确判定：
+     *   - `function`（含闭包 / 方法）后的 `{` 才是**函数体**的开始；
+     *   - `use function Foo\bar;` 是导入语句，不是定义 → 不算；
+     *   - 抽象/接口方法 `function foo();` 没有函数体 → 遇到 `;` 即撤销登记；
+     *   - 箭头函数 `fn() => expr` 没有花括号体 → 不参与；
+     *   - 参数默认值里的闭包（`function f($cb = function(){}) {}`）按 LIFO 正确配对。
+     *
+     * @param array<int,mixed> $tokens
+     * @return array<int,int> 每个 token 的函数嵌套深度
      */
-    private function buildGate(array $info, int $depth): string
+    private function functionScopeMap(array $tokens): array
+    {
+        $n = count($tokens);
+        $out = [];
+        $brace = 0;                 // 当前 `{` 深度
+        $fnDepth = 0;               // 当前函数嵌套深度
+        $braceStack = [];           // 每层 `{` 是否为函数体
+        $pending = [];              // 已见到 function、等待其函数体的登记栈
+        for ($i = 0; $i < $n; $i++) {
+            $t = $tokens[$i];
+            if (Parser::isToken($t) && $t[0] === T_FUNCTION) {
+                // `use function Foo\bar;` —— 导入语句，不是函数定义
+                $prev = Parser::prevSignificant($tokens, $i);
+                $isImport = $prev >= 0 && Parser::isToken($tokens[$prev])
+                    && $tokens[$prev][0] === T_USE;
+                if (!$isImport) {
+                    $pending[] = $brace;
+                }
+            }
+            $txt = Parser::text($t);
+            if ($txt === '{') {
+                $isFuncBody = false;
+                if ($pending !== [] && end($pending) === $brace) {
+                    array_pop($pending);
+                    $isFuncBody = true;
+                    $fnDepth++;
+                }
+                $braceStack[] = $isFuncBody;
+                $brace++;
+                $out[$i] = $fnDepth;
+                continue;
+            }
+            if ($txt === '}') {
+                $brace = max(0, $brace - 1);
+                if ($braceStack !== []) {
+                    if (array_pop($braceStack)) {
+                        $fnDepth = max(0, $fnDepth - 1);
+                    }
+                }
+                $out[$i] = $fnDepth;
+                continue;
+            }
+            if ($txt === ';' && $pending !== [] && end($pending) === $brace) {
+                // 抽象方法 / 接口方法：声明了函数却没有函数体 → 撤销登记
+                array_pop($pending);
+            }
+            $out[$i] = $fnDepth;
+        }
+        return $out;
+    }
+
+    /**
+     * 构造门闩。
+     *
+     * v1.3.3（bug 9）：**方法体内的门闩不得退化成编译期常量**。
+     *
+     * 旧实现在方法体内用：
+     *     (((PHP_VERSION_ID>>8)^K)&1)
+     * PHP_VERSION_ID 是编译期常量、K 是 salt 派生的编译期常量 —— 整个门闩就是一个
+     * 可以在构建期直接折成 `if(true)` 的常量表达式。`php -l` 看得到，静态分析一折就穿。
+     * 而现实中的框架代码（控制器 / Service / 模型方法）几乎全在方法里，
+     * 只有入口文件顶层的几句 echo 拿到了动态版 —— 保护形同虚设。
+     *
+     * 现在：函数/方法/闭包体内改用**运行期动态探针** `hrtime(true)`（单调纳秒时钟）：
+     *   - PHP >= 7.3 内建，本项目要求 PHP >= 7.4 → 恒可用，不可被 disable_functions 关掉；
+     *   - 返回整数，可直接参与位运算，零浮点、零字符串；
+     *   - 每次求值都不同 → 同一条语句多次执行走不同分支，动态插桩拿到的路径不可复用；
+     *   - 值由运行期时钟决定 → 构建期 / 静态分析都无法折出常量。
+     * 再与 salt 派生的常量 K 异或，保证不同门闩的"偏置"各不相同。
+     *
+     * 文件作用域（含顶层的 if/while 嵌套块 —— 块不创建作用域，文件级变量照样可见）
+     * 仍用原有的「版本 + 时间 + 反调试 + 是否被 include + 自增计数器」四探针形态。
+     *
+     * @param array{text:string,expr:string,vars:array<int,string>,kw:string} $info
+     * @param bool $inFunction 是否位于函数/方法/闭包体内
+     */
+    private function buildGate(array $info, bool $inFunction): string
     {
         $k = (int) hexdec(substr(bin2hex($this->salt->derive('envgate-k|' . $this->ctr, 3)), 0, 5));
         $this->ctr++;
 
-        if ($depth === 0) {
+        if (!$inFunction) {
             $v = $this->pv['v'];
             $t = $this->pv['t'];
             $d = $this->pv['d'];
@@ -420,9 +527,11 @@ final class EnvGate
             $n = $this->pv['n'];
             $cond = '(((' . $v . '>>8)^(' . $t . '&255)^' . $d . '^' . $i . '^(' . $n . '=' . $n . '+1))&1)';
         } else {
-            // 只用编译期常量 + 一个 salt 派生的整数：零运行期成本，且静态侧必须
-            // 先算清本机 PHP 版本才能知道走哪一支。
-            $cond = '(((PHP_VERSION_ID>>8)^' . $k . ')&1)';
+            // 运行期动态探针：hrtime(true) 是单调纳秒时钟，每次求值都不同。
+            // 静态侧无法把它折成常量（连常量折叠器也只能看到"一个函数调用"）。
+            // 必须显式 (int) 强转：32 位平台上 hrtime(true) 返回 float，
+            // 而 float ^ int 在 PHP 8 下是 TypeError（致命错误）。
+            $cond = '(((int)hrtime(true)^' . $k . ') & 1)';
         }
 
         // else 支：变量先拷进新名字再用，两支文本不同、输出逐字节相同

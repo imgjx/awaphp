@@ -6,7 +6,7 @@
 ![PHP](https://img.shields.io/badge/PHP-7.4~8.5-777BB4?logo=php&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-> 基于 PHP `tokenizer` 的源码混淆与运行时保护工具：把可读的 PHP 源码转换成**等价、可运行、但极难静态逆向**的形态。
+> 一个采用 **VMP（虚拟机保护）** 的**免扩展** PHP 混淆器：把可读的 PHP 源码编译成自定义字节码、交给产物内置的解释器执行，得到**等价、可运行、但极难静态逆向**的形态。
 
 混淆结果经 `php -l` 校验，且**运行输出与原文严格一致**——它抬高逆向成本，而不是改变程序行为。
 

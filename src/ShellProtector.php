@@ -121,6 +121,10 @@ final class ShellProtector
         $out = '';
         $prevChar = '';
         $prevTok = null;
+        // 双引号插值串 / heredoc 体内不补空格：那里的空白是字符串内容。
+        // `"$a$b"` 被 tokenizer 切成语义片段后，片段间本无空白；若按「两个 wordy
+        // 相邻」补空格，值就从 "AB" 静默变成 "A B"。（与 Obfuscator::emit 同因同修）
+        $inString = false;
         foreach ($tokens as $tok) {
             $text = is_array($tok) ? $tok[1] : $tok;
             if ($text === '') {
@@ -130,12 +134,23 @@ final class ShellProtector
             if (is_array($tok) && $tok[0] === T_OPEN_TAG) {
                 $text = rtrim($text) . ' ';
             }
-            if ($prevChar !== '' && self::needsSpace($prevTok, $prevChar, $text, $tok)) {
+            $isQuote = is_string($tok) && $tok === '"';
+            $isHdStart = is_array($tok) && $tok[0] === T_START_HEREDOC;
+            $isHdEnd = is_array($tok) && $tok[0] === T_END_HEREDOC;
+            if (!$inString && !$isQuote && !$isHdStart && $prevChar !== ''
+                && self::needsSpace($prevTok, $prevChar, $text, $tok)) {
                 $out .= ' ';
             }
             $out .= $text;
             $prevChar = $text[strlen($text) - 1];
             $prevTok = $tok;
+            if ($isQuote) {
+                $inString = !$inString;
+            } elseif ($isHdStart) {
+                $inString = true;
+            } elseif ($isHdEnd) {
+                $inString = false;
+            }
         }
         return $out;
     }

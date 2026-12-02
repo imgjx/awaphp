@@ -2189,17 +2189,34 @@ final class Obfuscator
         $out = '';
         $prevChar = '';
         $prevTok = null;
+        // 双引号插值串 / heredoc 体内【绝不能补空格】：那里每一个空白字符都是字符串内容。
+        // tokenizer 把插值串切成语义片段（`"` T_VARIABLE T_VARIABLE T_ENCAPSED_AND_WHITESPACE `"`），
+        // 片段之间本来没有空白，而 emit 的补空格规则看到「两个 wordy 相邻」
+        // （`$i` 的尾字符 i 与 `$j` 的首字符 $）会插一个空格 —— `"$i$j"` 于是静默变成
+        // `"$i $j"`：值多了一个空格，产物照样跑、只是输出错。故整段插值区间禁用补空格。
+        $inString = false;
         foreach ($tokens as $tok) {
             $text = is_array($tok) ? $tok[1] : $tok;
             if ($text === '') {
                 continue;
             }
-            if ($prevChar !== '' && $this->needsSpace($prevTok, $prevChar, $text, $tok)) {
+            $isQuote = is_string($tok) && $tok === '"';
+            $isHdStart = is_array($tok) && $tok[0] === T_START_HEREDOC;
+            $isHdEnd = is_array($tok) && $tok[0] === T_END_HEREDOC;
+            if (!$inString && !$isQuote && !$isHdStart && $prevChar !== ''
+                && $this->needsSpace($prevTok, $prevChar, $text, $tok)) {
                 $out .= ' ';
             }
             $out .= $text;
             $prevChar = $text[strlen($text) - 1];
             $prevTok = $tok;
+            if ($isQuote) {
+                $inString = !$inString;
+            } elseif ($isHdStart) {
+                $inString = true;
+            } elseif ($isHdEnd) {
+                $inString = false;
+            }
         }
         return $out;
     }

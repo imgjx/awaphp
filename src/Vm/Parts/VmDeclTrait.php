@@ -108,6 +108,7 @@ trait VmDeclTrait
                 $c->next();
             }
             if ($c->is('{')) {
+                $c->next(); // 消费 '{'（untilMatchBrace 契约：'{' 由调用方消费）
                 $iinner = $c->untilMatchBrace();
                 $prevClass = $this->curClass;
                 $this->curClass = $iname;
@@ -691,6 +692,7 @@ trait VmDeclTrait
         if ($c->is('{')) {
             // 适配块：规则以 ';' 分隔。块内无嵌套括号/花括号（PHP 语法保证），
             // 按 ';' 粗切即可。
+            $c->next(); // 消费 '{'（untilMatchBrace 契约：'{' 由调用方消费）
             $block = $c->untilMatchBrace();
             foreach ($this->splitTopSemicolons($block) as $rtoks) {
                 if ($this->onlyWs($rtoks)) {

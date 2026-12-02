@@ -18,6 +18,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/../Support/ExprEval.php';
+
 final class IdentityExpr
 {
     private int $seed;
@@ -518,13 +520,21 @@ final class IdentityExpr
     /**
      * 构建期自检：生成式是否与原值等价（整数按值、字符串按内容）。
      * 返回 true 表示安全可用。
+     *
+     * v1.3.3：过去用 `eval('return ' . $expr)` 求值。eval 会把表达式送进 PHP
+     * 编译器 —— 在在线混淆服务场景下，这正是要彻底消除的构建期 eval。
+     * 现改为 {@see ExprEval}：静态解析 + 白名单纯函数求值，全程不执行用户代码，
+     * 也永不触发任何未列入白名单的函数。
+     *
+     * 无法求值（表达式含白名单外的函数 / 语法不成立）时返回 false，
+     * 即"该生成式不可用"——调用方会退回到不注入该形态，绝不冒险。
+     *
      * @param int|string $expected
      */
     public function verify($expected, string $expr): bool
     {
-        try {
-            $got = eval('return ' . $expr . ';');
-        } catch (Throwable $e) {
+        [$ok, $got] = ExprEval::evalExpr($expr);
+        if (!$ok) {
             return false;
         }
         if (is_int($expected)) {

@@ -34,6 +34,10 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../Support/LoopScanTrait.php';
+require_once __DIR__ . '/../Support/PhpLiteral.php';
+require_once __DIR__ . '/../Support/ConstExprScan.php';
+require_once __DIR__ . '/../Support/ExprEval.php';
+require_once __DIR__ . '/../Support/Lint.php';
 
 final class LogicRewriter
 {
@@ -124,6 +128,48 @@ final class LogicRewriter
     }
 
     /**
+     * 逐位置标注「常量表达式上下文」与「declare(...) 之内」。
+     *
+     * v1.3.3（bug 11 修复）：
+     * 旧实现里 transformRange 的每次递归都 `new LogicCtx()` 从零数括号，
+     * 于是子区间完全不知道自己在原文件里处于
+     * const / case / 参数默认值 / 属性默认值 / #[...] / static 初始化 / declare 之中。
+     * 只靠「递归时 transformNumbers=false」这一个参数把数字改写挡在门外，
+     * 属于**用参数掩盖了上下文丢失** —— 一旦哪天有人在递归里也开数字变换，
+     * const X = ... 里就会冒出函数调用（编译期致命错误）。
+     *
+     * 现在改为：先在**完整 token 流**上单遍算出逐位置标注，
+     * 递归时按子区间**切片继承**，位置语义与父级完全一致。
+     *
+     * @param array<int,mixed> $tokens
+     * @return array{const:array<int,bool>,declare:array<int,bool>,nameRef:array<int,bool>}
+     */
+    private function constCtxPositions(array $tokens): array
+    {
+        $n = count($tokens);
+        $ctx = new LogicCtx();
+        $constAt = [];
+        $declareAt = [];
+        for ($i = 0; $i < $n; $i++) {
+            $ctx->step($tokens, $i);
+            $constAt[$i] = $ctx->isConstContext();
+            $declareAt[$i] = $ctx->inDeclare();
+        }
+        // 名字引用型字符串（$GLOBALS['x'] 的键 / compact('x') 的参数）同样按位置标注：
+        // 它是「变量名的语义引用」而非数据，编码后变量层认不出，$GLOBALS 与同名变量脱钩。
+        // 必须在**完整 token 流**上算——子区间切片常把 `$GLOBALS` 与它的键切到两边，
+        // 逐区间重算会漏标（键被当成普通数据编码掉）。
+        // 注意：这里转成**等长布尔数组**（而非 nameRefIndices 的稀疏下标集），
+        // 否则 array_slice 切片时稀疏整数键会被重新编号，标注整体错位。
+        $nameRefIdx = ConstExprScan::nameRefIndices($tokens);
+        $nameRef = [];
+        for ($i = 0; $i < $n; $i++) {
+            $nameRef[$i] = !empty($nameRefIdx[$i]);
+        }
+        return ['const' => $constAt, 'declare' => $declareAt, 'nameRef' => $nameRef];
+    }
+
+    /**
      * 表达式级递归变换：对区间内的 token 单遍收集变换点（数字 / ! / 比较 / 布尔 / 顶层赋值），
      * 按起始位置重建（重叠时取覆盖更大者）。
      *
@@ -133,18 +179,39 @@ final class LogicRewriter
      *
      * $transformNumbers=true 仅在「顶层整段」开启：数字只在能正确判断上下文（const/运行时）
      * 的位置改写；递归子调用传 false，避免常量上下文内误用函数形态（且内层数字保持字面量亦合法）。
+     *
+     * v1.3.3（bug 11 修复）：$ctxPos 是**逐位置**的上下文标注（const / declare），
+     * 由 {@see constCtxPositions()} 在**完整 token 流**上一次性算出。
+     * 递归子区间直接沿用父级对应位置的标注（array_slice 切片），
+     * 不再像旧实现那样每次 `new LogicCtx()` 从零数括号 —— 那样会把
+     * 「本区间处于 declare() / const / 参数默认值 / 属性默认值 / #[...] / static 初始化
+     * 之中」这些状态全部丢掉，只靠「递归时 transformNumbers=false」一个参数
+     * 把数字改写挡在门外，等于用参数掩盖了上下文丢失。
+     *
      * @param array<int,mixed> $tokens
+     * @param array{const:array<int,bool>,declare:array<int,bool>}|null $ctxPos
      * @return array<int,mixed>
      */
-    private function transformRange(array $tokens, bool $transformNumbers): array
+    private function transformRange(array $tokens, bool $transformNumbers, ?array $ctxPos = null): array
     {
         $n = count($tokens);
-        $ctx = new LogicCtx();
+        if ($ctxPos === null) {
+            $ctxPos = $this->constCtxPositions($tokens);
+        }
+        $constAt = $ctxPos['const'];
+        $declareAt = $ctxPos['declare'];
+        // 名字引用型字符串（$GLOBALS['x'] 键 / compact('x') 参数）不能编码：
+        // 它们是变量名的语义引用，编码后变量重命名层认不出，$GLOBALS 与同名变量脱钩。
+        // 标注随 ctxPos 由父级切片继承（完整流上算一次），子区间不再各自重算。
+        $nameRef = $ctxPos['nameRef'];
         /** @var array<int,array{end:int,start:int,repl:array<int,mixed>}> $matches */
         $matches = [];
         for ($i = 0; $i < $n; $i++) {
-            $ctx->step($tokens, $i);
             $tok = $tokens[$i];
+            // 上下文判定改为查**逐位置标注**（由父级完整 token 流算出并切片继承），
+            // 而不是就地 new LogicCtx() 从零数括号。
+            $inDeclare = !empty($declareAt[$i]);
+            $isConst = !empty($constAt[$i]);
 
             // —— 数字字面量恒等展开（仅顶层）——
             if ($transformNumbers && $this->isIntLiteral($tok)) {
@@ -156,11 +223,15 @@ final class LogicRewriter
                 // 展开成恒等表达式（如 (2===2?2:2)）会触发
                 // "'continue' operator with non-integer operand is no longer supported"。
                 // 这类跳转层级操作数一律保持原样。
-                if (!$this->isJumpLevelOperand($tokens, $i) && !$ctx->inDeclare()) {
-                    $expr = $ctx->isConstContext()
-                        ? $this->id->intExprConstSafe($tok[1], $this->constSeed)
-                        : $this->id->intExpr((int) $tok[1]);
-                    if ($expr !== null && $this->id->verify((int) $tok[1], $expr)) {
+                if (!$this->isJumpLevelOperand($tokens, $i) && !$inDeclare) {
+                    // PHP 7.4 起数字分隔符 `1_000_000` 是合法字面量，`(int)"1_000_000"`
+                    // 只取到前缀 1 —— 直接强转会静默改值，必须先去掉分隔符。
+                    $digits = str_replace('_', '', (string) $tok[1]);
+                    $numVal = (int) $digits;
+                    $expr = $isConst
+                        ? $this->id->intExprConstSafe($digits, $this->constSeed)
+                        : $this->id->intExpr($numVal);
+                    if ($expr !== null && $this->id->verify($numVal, $expr)) {
                         $matches[$i] = ['start' => $i, 'end' => $i, 'repl' => $this->exprTokens($expr)];
                     }
                 }
@@ -172,6 +243,10 @@ final class LogicRewriter
             // 属性参数）里的字符串必须是字面量，调用 base64_decode 等会致命；
             // heredoc/nowdoc 与插值字符串不是单个 T_CONSTANT_ENCAPSED_STRING，天然不在此列。
             if ($transformNumbers && is_array($tok) && $tok[0] === T_CONSTANT_ENCAPSED_STRING) {
+                // 名字引用型字符串（$GLOBALS 键 / compact 参数）保持字面量
+                if (isset($nameRef[$i])) {
+                    continue;
+                }
                 // 大循环内已被替换成轻量形态（拼接或原样），不再展开成函数调用积木
                 if (!empty($tok[3])) {
                     continue;
@@ -179,7 +254,7 @@ final class LogicRewriter
                 // 逐壳层模式：超过长度上限的字符串一律不碰——那几乎必定是内层壳的
                 // base64/gz/字节码密文载荷，改写它会膨胀产物且与结构指纹冲突。
                 $tooLong = $this->strMaxLen > 0 && strlen($tok[1]) > $this->strMaxLen;
-                if (!$tooLong && !$ctx->inDeclare() && !$ctx->isConstContext()) {
+                if (!$tooLong && !$inDeclare && !$isConst) {
                     $s = $this->stripQuotes($tok[1]);
                     $expr = $s === null ? null : $this->id->stringExpr($s);
                     if ($s !== null && $expr !== null && $this->id->verify($s, $expr)) {
@@ -191,7 +266,7 @@ final class LogicRewriter
 
             // —— 一元 ! 重组 ——
             if ($this->intensity >= 1 && $this->isChar($tok, '!') && !$this->isBangOf($tokens, $i)) {
-                $r = $this->tryUnaryNot($tokens, $i);
+                $r = $this->tryUnaryNot($tokens, $i, $ctxPos);
                 if ($r !== null) {
                     $matches[$r['start']] = ['start' => $r['start'], 'end' => $r['end'], 'repl' => $r['repl']];
                     continue;
@@ -201,7 +276,7 @@ final class LogicRewriter
             // —— 比较重组（intensity >= 2，仅 < > <= >=）——
             $kind = $this->compareKind($tok);
             if ($this->intensity >= 2 && $kind !== null) {
-                $r = $this->tryCompare($tokens, $i, $kind);
+                $r = $this->tryCompare($tokens, $i, $kind, $ctxPos);
                 if ($r !== null) {
                     $matches[$r['start']] = ['start' => $r['start'], 'end' => $r['end'], 'repl' => $r['repl']];
                     continue;
@@ -210,7 +285,7 @@ final class LogicRewriter
 
             // —— 布尔重组（intensity >= 2）——
             if ($this->intensity >= 2 && $this->isBoolOp($tok)) {
-                $r = $this->tryBool($tokens, $i, $tok[0]);
+                $r = $this->tryBool($tokens, $i, $tok[0], $ctxPos);
                 if ($r !== null) {
                     $matches[$r['start']] = ['start' => $r['start'], 'end' => $r['end'], 'repl' => $r['repl']];
                     continue;
@@ -229,9 +304,10 @@ final class LogicRewriter
     // ====================================================================
     /**
      * @param array<int,mixed> $tokens
+     * @param array{const:array<int,bool>,declare:array<int,bool>,nameRef:array<int,bool>} $ctxPos
      * @return array{start:int,end:int,repl:array<int,mixed>}|null
      */
-    private function tryUnaryNot(array $tokens, int $i): ?array
+    private function tryUnaryNot(array $tokens, int $i, array $ctxPos): ?array
     {
         $right = $this->rightOperand($tokens, $i, 70);
         if ($right === null) {
@@ -247,7 +323,14 @@ final class LogicRewriter
         if ($this->nextIsAssignment($tokens, $re)) {
             return null;
         }
-        $x = $this->tokensToSource($this->transformRange(array_slice($tokens, $rs, $re - $rs + 1), false));
+        // v1.3.3（bug 11）：递归子区间**继承父级的逐位置上下文标注**。
+        // 旧实现这里 new LogicCtx() 从零数括号，子区间完全不知道自己在原文件里
+        // 处于 const / 参数默认值 / 属性默认值 / declare 之中。
+        $x = $this->tokensToSource($this->transformRange(
+            array_slice($tokens, $rs, $re - $rs + 1),
+            true,
+            $this->sliceCtx($ctxPos, $rs, $re - $rs + 1)
+        ));
         $target = '((' . $x . ') == false)';
         $repl = $this->exprTokens($target);
         if (!$this->verifyExpr("!$x", $target, [$x])) {
@@ -258,15 +341,24 @@ final class LogicRewriter
 
     // ====================================================================
     // 比较重组（类型安全恒等式，仅 < > <= >=；==/!=/===/!== 不改写）：
-    //   A <  B ≡ (A<=>B) === -1      A >  B ≡ (A<=>B) === 1
-    //   A <= B ≡ (A<=>B) !==  1      A >= B ≡ (A<=>B) !== -1
+    //   A <  B ≡ (A<=>B) === -1      A >  B ≡ (B<=>A) === -1
+    //   A <= B ≡ (A<=>B) !==  1      A >= B ≡ (B<=>A) !==  1
     //   （<=> 对对象、与原 < 等算子行为一致——都抛异常，故不会引入新异常。）
+    //
+    // v1.3.3：**gt / gte 必须交换操作数**。
+    //   PHP 8 实测：NAN <=> 1 / 1 <=> NAN / NAN <=> NAN 一律返回 int(1)，
+    //   而 NAN > 1 / NAN >= 1 / NAN < 1 / NAN <= 1 一律为 false。
+    //   于是「(A<=>B) === 1」在 A=NAN 时为**真**，而原式 NAN > B 为**假** ——
+    //   静默算错，产物照跑不误。
+    //   改成交换操作数形式后：A > B ≡ (B<=>A) === -1、NAN 时 (1<=>NAN)=1 ≠ -1 → 假，
+    //   与原式一致；lt / lte 保持原顺序即可（NAN 时 <=> 得 1，与「假」一致）。
     // ====================================================================
     /**
      * @param array<int,mixed> $tokens
+     * @param array{const:array<int,bool>,declare:array<int,bool>,nameRef:array<int,bool>} $ctxPos
      * @return array{start:int,end:int,repl:array<int,mixed>}|null
      */
-    private function tryCompare(array $tokens, int $i, string $kind): ?array
+    private function tryCompare(array $tokens, int $i, string $kind, array $ctxPos): ?array
     {
         $left = $this->leftOperand($tokens, $i, 30);
         $right = $this->rightOperand($tokens, $i, 30);
@@ -289,14 +381,23 @@ final class LogicRewriter
         if ($this->nextIsAssignment($tokens, $rE)) {
             return null;
         }
-        $a = $this->tokensToSource($this->transformRange(array_slice($tokens, $lS, $lE - $lS + 1), false));
-        $b = $this->tokensToSource($this->transformRange(array_slice($tokens, $rS, $rE - $rS + 1), false));
+        // v1.3.3（bug 11）：递归子区间继承父级上下文标注（见 tryUnaryNot 注释）。
+        $a = $this->tokensToSource($this->transformRange(
+            array_slice($tokens, $lS, $lE - $lS + 1),
+            true,
+            $this->sliceCtx($ctxPos, $lS, $lE - $lS + 1)
+        ));
+        $b = $this->tokensToSource($this->transformRange(
+            array_slice($tokens, $rS, $rE - $rS + 1),
+            true,
+            $this->sliceCtx($ctxPos, $rS, $rE - $rS + 1)
+        ));
         $glyph = ['lt' => '<', 'gt' => '>', 'lte' => '<=', 'gte' => '>='][$kind];
         switch ($kind) {
             case 'lt':  $target = '(((' . $a . ') <=> (' . $b . ')) === -1)'; break;
-            case 'gt':  $target = '(((' . $a . ') <=> (' . $b . ')) === 1)'; break;
+            case 'gt':  $target = '(((' . $b . ') <=> (' . $a . ')) === -1)'; break;
             case 'lte': $target = '(((' . $a . ') <=> (' . $b . ')) !== 1)'; break;
-            case 'gte': $target = '(((' . $a . ') <=> (' . $b . ')) !== -1)'; break;
+            case 'gte': $target = '(((' . $b . ') <=> (' . $a . ')) !== 1)'; break;
             default:    return null;
         }
         if (!$this->verifyExpr("($a) " . $glyph . " ($b)", $target, [$a, $b])) {
@@ -308,16 +409,24 @@ final class LogicRewriter
     // ====================================================================
     // 布尔重组（类型安全、对任意类型恒真的真值恒等式）：
     //   真值位 truthy(X) ≡ (X != false)
-    //   A && B ≡ ((A != false) + (B != false)) === 2
-    //   A || B ≡ ((A != false) + (B != false)) !== 0
-    //   A xor B ≡ ((A != false) + (B != false)) === 1
+    //   A && B ≡ ((A != false) ? ((B != false) : false)   ← 三元形式，保留短路
+    //   A || B ≡ ((A != false) ? true : ((B != false)))
+    //   A xor B ≡ ((A != false) != ((B != false)))
     //   （X != false 对任何类型都成立且绝不抛异常，包括数组/对象。）
+    //
+    // v1.3.3：旧实现用「真值位相加」的形式：
+    //   A && B ≡ ((A != false) + (B != false)) === 2
+    // 该形式**无条件求值右操作数** —— 短路语义被打破。
+    //   `isset($a) && $a->open()` 这类写法，右操作数在 a 不存在时本不该被求值；
+    //   改写后 $a->open() 一定被求值 → 未定义属性警告 / 致命错误 / 行为改变。
+    // 改用三元形式后：A 为假时**根本不进入 then/else 的另一支**，短路语义完整保留。
     // ====================================================================
     /**
      * @param array<int,mixed> $tokens
+     * @param array{const:array<int,bool>,declare:array<int,bool>,nameRef:array<int,bool>} $ctxPos
      * @return array{start:int,end:int,repl:array<int,mixed>}|null
      */
-    private function tryBool(array $tokens, int $i, int $kind): ?array
+    private function tryBool(array $tokens, int $i, int $kind, array $ctxPos): ?array
     {
         $left = $this->leftOperand($tokens, $i, 5);
         $right = $this->rightOperand($tokens, $i, 5);
@@ -342,22 +451,50 @@ final class LogicRewriter
         if ($this->nextIsAssignment($tokens, $rE)) {
             return null;
         }
-        $a = $this->tokensToSource($this->transformRange(array_slice($tokens, $lS, $lE - $lS + 1), false));
-        $b = $this->tokensToSource($this->transformRange(array_slice($tokens, $rS, $rE - $rS + 1), false));
+        // v1.3.3（bug 11）：递归子区间继承父级上下文标注（见 tryUnaryNot 注释）。
+        $a = $this->tokensToSource($this->transformRange(
+            array_slice($tokens, $lS, $lE - $lS + 1),
+            true,
+            $this->sliceCtx($ctxPos, $lS, $lE - $lS + 1)
+        ));
+        $b = $this->tokensToSource($this->transformRange(
+            array_slice($tokens, $rS, $rE - $rS + 1),
+            true,
+            $this->sliceCtx($ctxPos, $rS, $rE - $rS + 1)
+        ));
         if ($kind === T_BOOLEAN_OR || $kind === T_LOGICAL_OR) {
-            $target = '((((' . $a . ') != false) + ((' . $b . ') != false)) !== 0)';
+            $target = '((' . '((' . $a . ') != false) ? true : ((' . $b . ') != false)' . ')';
             $src = "($a) || ($b)";
         } elseif ($kind === T_LOGICAL_XOR) {
-            $target = '((((' . $a . ') != false) + ((' . $b . ') != false)) === 1)';
+            $target = '(((' . $a . ') != false) != ((' . $b . ') != false))';
             $src = "($a) xor ($b)";
         } else { // T_BOOLEAN_AND / T_LOGICAL_AND
-            $target = '((((' . $a . ') != false) + ((' . $b . ') != false)) === 2)';
+            $target = '((' . '((' . $a . ') != false) ? ((' . $b . ') != false) : false' . ')';
             $src = "($a) && ($b)";
         }
         if (!$this->verifyExpr($src, $target, [$a, $b])) {
             return null;
         }
         return ['start' => $lS, 'end' => $rE, 'repl' => $this->exprTokens($target)];
+    }
+
+    /**
+     * 按子区间切出上下文标注（bug 11 的核心）。
+     *
+     * 递归子区间的 token 下标从 0 重新计数，而标注是按**原文件位置**算出来的，
+     * 所以必须按同样的偏移切片继承 —— 不能在子区间上重算（重算会丢掉
+     * 「本区间处于 const / 参数默认值 / declare 之中」这些跨区间状态）。
+     *
+     * @param array{const:array<int,bool>,declare:array<int,bool>,nameRef:array<int,bool>} $ctxPos
+     * @return array{const:array<int,bool>,declare:array<int,bool>,nameRef:array<int,bool>}
+     */
+    private function sliceCtx(array $ctxPos, int $start, int $len): array
+    {
+        return [
+            'const' => array_slice($ctxPos['const'], $start, $len),
+            'declare' => array_slice($ctxPos['declare'], $start, $len),
+            'nameRef' => array_slice($ctxPos['nameRef'], $start, $len),
+        ];
     }
 
     // ====================================================================
@@ -975,61 +1112,67 @@ final class LogicRewriter
     }
 
     /**
-     * 整条重组前后逐值等价校验。
-     * 优先直接 eval（字面量场景，最严格）；当操作数含未定义变量/函数时改用「样本值代入」：
-     * 把每个操作数源码串替换为代表性真值/假值字面量，覆盖真值类的全部组合，
-     * 由于所有恒等式只依赖操作数的真值或大小关系，样本覆盖即等价于全量验证。
+     * 整条重组前后逐值等价校验（**零 eval**：绝不把用户源码送进 PHP 编译器）。
+     *
+     * v1.3.3：本方法过去用 `@eval('return ' . $code)` 对**用户源码片段**求值。
+     * 在线混淆服务场景下，这就是一个免费的 webshell 注入器 —— 与 v1.2.8 在
+     * ConstFolder 里移除 eval 的动机相同（那一轮只清了常量折叠，漏了逻辑变换层
+     * 与恒等式层）。现改为：把操作数替换为代表性样本字面量后，交由
+     * {@see ExprEval} 静态解析并求值，全程不执行任何用户代码。
+     *
+     * 校验策略：
+     *   - 目标表达式先过**语法门禁**（{@see isExprSyntaxValid()}，进程内 parser，不执行）；
+     *   - 操作数按长度降序逐个替换为样本字面量，覆盖真值类的全部组合；
+     *   - 两侧都用 ExprEval 求值并逐值比对；
+     *   - 任一侧**无法求值**（解析不了 / 未知函数 / 未定义变量）时，
+     *     判定为"无法验证" → **拒绝**该次变换（宁可少变换，绝不放过错语义）。
+     *
+     * 注：旧实现在这种情况下会"信任恒等式"放行（返回 true）。但那条路径正是
+     * v1.2.7 修过的 bug 的温床（"php -l 外壳合法、内层 eval 炸的整站 fatal"），
+     * 因此本版改为保守拒绝。
+     *
      * @param string[] $operands 需替换的操作数源码串（按长度降序替换以避免前缀串误伤）
      */
     private function verifyExpr(string $srcExpr, string $targetExpr, array $operands = []): bool
     {
-        // v1.2.7：变换产出的 target 若语法非法，必须拒绝本次变换。旧实现把 @eval 的
-        // ParseError 一并吞成 null，再走「无法验证则信任恒等式」分支放行，导致
-        // `php -l` 外壳合法、内层 eval 炸的整站 fatal（三元 + 多重 || 边界）。
+        // 目标表达式语法非法 → 拒绝本次变换。
         if (!$this->isExprSyntaxValid($targetExpr)) {
             return false;
         }
-        $ev = static function (string $code) {
-            try {
-                $r = @eval('return ' . $code . ';');
-                if ($r === null && error_get_last() !== null
-                    && (stripos(error_get_last()['message'], 'undefined') !== false
-                        || stripos(error_get_last()['message'], 'not found') !== false)) {
-                    return null; // 无法字面验证，信任已证明的恒等式
-                }
-                return $r;
-            } catch (\Throwable $e) {
-                return null;
-            }
-        };
+        // 两侧都必须能求值，否则无法比对 → 拒绝。
+        [$srcOk, $srcVal] = ExprEval::evalExpr($srcExpr);
+        if (!$srcOk) {
+            return false;
+        }
         if ($operands === []) {
-            $a = $ev($srcExpr);
-            $b = $ev($targetExpr);
-            if ($a === null || $b === null) {
-                return true; // 含未定义变量/函数等，信任恒等式
-            }
-            return $a === $b;
+            [$tgtOk, $tgtVal] = ExprEval::evalExpr($targetExpr);
+            return $tgtOk && self::sameValue($srcVal, $tgtVal);
         }
-        if (count($operands) === 1) {
-            $samples = [true, false, 0, 1, '', '0', 'x', [], null, 2.0, -1];
-            $op = $operands[0];
-            foreach ($samples as $va) {
-                $s = str_replace($op, $this->lit($va), $srcExpr);
-                $t = str_replace($op, $this->lit($va), $targetExpr);
-                $sv = $ev($s);
-                $tv = $ev($t);
-                if ($sv === null || $tv === null || $sv !== $tv) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        $samples = [true, false, 0, 1, '', 'x', []];
+        // 样本值覆盖：所有恒等式只依赖操作数的真值或大小关系，
+        // 样本覆盖即等价于全量验证。
+        // NAN/INF 必须纳入：gt/ge 的 `<=>` 等价式对 NAN 不等价（NAN<=>x 恒为 1
+        // 而 NAN>x 恒为 false），故 tryCompare 的 gt/gte 交换了操作数才 NAN 安全。
+        // 样本里带上 NAN/INF 才能让这条修复被回归覆盖。
+        $samples = [true, false, 0, 1, '', '0', 'x', [], null, 2.0, -1, NAN, INF, -INF];
         // 长操作数优先替换，避免 $x 误伤 $xy / $x[0]
         $ops = $operands;
         usort($ops, static fn ($x, $y) => strlen($y) <=> strlen($x));
         foreach ($samples as $va) {
-            foreach ($samples as $vb) {
+            $s = str_replace($ops[0], $this->lit($va), $srcExpr);
+            $t = str_replace($ops[0], $this->lit($va), $targetExpr);
+            [$sOk, $sVal] = ExprEval::evalExpr($s);
+            [$tOk, $tVal] = ExprEval::evalExpr($t);
+            if (!$sOk || !$tOk || !self::sameValue($sVal, $tVal)) {
+                return false;
+            }
+        }
+        if (count($ops) === 1) {
+            return true;
+        }
+        // 双操作数：覆盖真值类的全部组合
+        $pairs = [true, false, 0, 1, '', 'x', [], NAN, INF, -INF];
+        foreach ($pairs as $va) {
+            foreach ($pairs as $vb) {
                 $s = $srcExpr;
                 $t = $targetExpr;
                 foreach ($ops as $idx => $op) {
@@ -1037,14 +1180,31 @@ final class LogicRewriter
                     $s = str_replace($op, $val, $s);
                     $t = str_replace($op, $val, $t);
                 }
-                $sv = $ev($s);
-                $tv = $ev($t);
-                if ($sv === null || $tv === null || $sv !== $tv) {
+                [$sOk, $sVal] = ExprEval::evalExpr($s);
+                [$tOk, $tVal] = ExprEval::evalExpr($t);
+                if (!$sOk || !$tOk || !self::sameValue($sVal, $tVal)) {
                     return false;
                 }
             }
         }
         return true;
+    }
+
+    /**
+     * 逐值相等判定。
+     *
+     * 注意 NAN：NAN !== NAN 恒为 true，若直接用 `===` 比较，
+     * "两侧都是同一个 NAN"会被误判成"不相等"。因此单独用 is_nan 判定。
+     */
+    private static function sameValue(mixed $a, mixed $b): bool
+    {
+        if ($a === $b) {
+            return true;
+        }
+        if (is_float($a) && is_float($b) && is_nan($a) && is_nan($b)) {
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -1068,26 +1228,23 @@ final class LogicRewriter
     }
 
     /**
-     * v1.2.7：纯语法检查表达式（不执行、无副作用）。
+     * 纯语法检查表达式（不执行、无副作用）。
      *
-     * 把表达式包进一个【永不调用】的唯一命名函数体：eval 只编译函数体（触发语法检查），
-     * 函数体内的 return 表达式不会被执行。用递增序号保证函数名唯一，避免重复声明。
-     * 这样能可靠拦截 `((...)) = expr` / 括号失配 等变换产物语法错误。
+     * v1.3.3：过去用 `@eval('if(false){function __awa_syn_N(){return (EXPR);}}')`
+     * 借"编译函数体"触发一次语法检查。eval 会把表达式**送进 PHP 编译器**，
+     * 在在线混淆服务里等于把用户上传的片段交给编译器处理 —— 这正是本版本
+     * 要彻底去掉的构建期 eval。
+     *
+     * 现改为 {@see Lint::ok()}：`token_get_all($code, TOKEN_PARSE)` 走的就是
+     * PHP 自己的 parser，语法错误直接抛 ParseError，**只解析不执行**，
+     * 且不 fork 子进程（比 `php -l` 快两个数量级）。
+     *
+     * 表达式被包进 `return (EXPR);` —— 与旧实现"包进函数体的 return"等价：
+     * 括号失配、`((...)) = expr` 这类产物语法错误都会被 parser 拦下。
      */
     private function isExprSyntaxValid(string $expr): bool
     {
-        static $seq = 0;
-        $fn = '__awa_syn_' . (++$seq);
-        $code = 'if(false){function ' . $fn . '(){return (' . $expr . ');}}';
-        try {
-            $r = @eval($code);
-            return $r !== false || error_get_last() === null
-                || stripos((string) (error_get_last()['message'] ?? ''), 'syntax error') === false;
-        } catch (\ParseError $e) {
-            return false;
-        } catch (\Throwable $e) {
-            return true; // 非语法错误（如重复声明）不影响语法有效性判断
-        }
+        return Lint::ok('<?php return (' . $expr . ');');
     }
 
     private function lit($v): string
@@ -1172,16 +1329,10 @@ final class LogicRewriter
         if ($raw === '' || strlen($raw) < 2) {
             return $raw;
         }
-        $q = $raw[0];
-        $inner = substr($raw, 1, -1);
-        if ($q === "'") {
-            // 单引号只认 \\ 与 \'
-            return preg_replace_callback('/\\\\([\\\\\'])/', static fn ($m): string => $m[1], $inner);
-        }
-        if (str_contains($inner, '$') || str_contains($inner, '\\u{')) {
-            return null;
-        }
-        return stripcslashes($inner);
+        // 统一走 PhpLiteral：stripcslashes 会把未知转义（`\d \w \s \/`）的反斜杠丢掉，
+        // 使正则模式串 `"/\d+/"` 被当成 `"/d+/"`（语义从"任意数字"变"字母 d"），
+        // 产物 php -l 干净、运行不报错——静默算错。PhpLiteral 严格对齐 PHP 语义。
+        return PhpLiteral::decode($raw);
     }
 
     private function collectVars(array $tokens): void

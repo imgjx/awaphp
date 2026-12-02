@@ -503,6 +503,16 @@ final class FunctionSplitter
         if ($expr === '') {
             return null;
         }
+        // v1.3.2 修复：value 模式把表达式搬进新函数、变量【按值】传参。若表达式里含
+        // 函数/闭包调用（`$f(2)`、`$arr[0]()`、`($cb)()`），该调用可能通过
+        // `use (&$x)` / 引用参数 / 全局，修改「同一表达式里后面还要读的变量」——
+        // 函数内的副本停在调用前的旧值，静默算错且无报错：
+        //     $a = 3; $f = function($x) use (&$a){ $a += $x; return $a; };
+        //     echo $f(2), "|", $a;        // 原生 5|5；按值提取后 5|3
+        // 这类表达式不提取（原语句保留），由调用方原有顺序执行，语义不变。
+        if ($this->exprHasCall($tokens, $exprStart, $e)) {
+            return null;
+        }
         if ($isAssign) {
             $body = 'return ' . $expr . ';';
             $kind = 'assign';
@@ -597,6 +607,39 @@ final class FunctionSplitter
      * 表达式 token 白名单检查，同时收集变量名。
      * @param array<int,string> $vars
      */
+    /**
+     * 表达式区间内是否出现"函数/闭包/可调用对象调用"。
+     *
+     * 判定：某个 `(` 的前一个有效 token 是 `变量` / `标识符` / `)` / `]`——即
+     * `$f(` / `foo(` / `(expr)(` / `$arr[0](`。这类调用可能带副作用（引用捕获、
+     * 引用参数、改全局），value 模式按值传参会丢副作用，必须放弃提取。
+     *
+     * 命名函数调用（`strlen(` 等）在 safeExprToken 里已被 T_STRING 白名单挡掉
+     * （只允许 true/false/null），这里主要拦 `$f(` 这类变量调用。
+     *
+     * @param array<int,mixed> $tokens
+     */
+    private function exprHasCall(array $tokens, int $from, int $to): bool
+    {
+        for ($i = $from; $i <= $to; $i++) {
+            if (!Parser::isToken($tokens[$i]) && Parser::text($tokens[$i]) === '(') {
+                $p = $this->prevSig($tokens, $i);
+                if ($p >= 0) {
+                    $pt = $tokens[$p];
+                    if (Parser::isToken($pt)) {
+                        if ($pt[0] === T_VARIABLE || $pt[0] === T_STRING
+                            || $pt[0] === T_NAME_FULLY_QUALIFIED || $pt[0] === T_NAME_QUALIFIED) {
+                            return true;
+                        }
+                    } elseif (Parser::text($pt) === ')' || Parser::text($pt) === ']') {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private function safeExprToken($t, array &$vars): bool
     {
         if (Parser::isToken($t)) {
