@@ -280,7 +280,7 @@ final class StringEncoder
                         if (preg_match('/^\{([0-9a-fA-F]+)\}/', substr($inner, $i + 2), $m)) {
                             $cp = hexdec($m[1]);
                             $out .= Utf8::chr((int) $cp);
-                            $i += 2 + strlen($m[0]) + 2;
+                            $i += 2 + strlen($m[0]);
                         } else {
                             $out .= '\\u'; $i += 2;
                         }

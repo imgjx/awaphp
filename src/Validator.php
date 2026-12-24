@@ -53,11 +53,13 @@ final class Validator
             return $r;
         }
         $result = Lint::check($code, true);
-        $this->logger->warn('php -l 校验未通过: ' . trim($result['output']));
-        $dir = getenv('OBF_LINT_DUMP');
-        if (is_string($dir) && $dir !== '') {
-            @mkdir($dir, 0777, true);
-            @file_put_contents(rtrim($dir, '/') . '/' . date('His') . '_' . substr(md5($code), 0, 6) . '.php', $code);
+        if (empty($result['ok'])) {
+            $this->logger->warn('php -l 校验未通过: ' . trim($result['output']));
+            $dir = getenv('OBF_LINT_DUMP');
+            if (is_string($dir) && $dir !== '') {
+                @mkdir($dir, 0777, true);
+                @file_put_contents(rtrim($dir, '/') . '/' . date('His') . '_' . substr(md5($code), 0, 6) . '.php', $code);
+            }
         }
         return $result;
     }

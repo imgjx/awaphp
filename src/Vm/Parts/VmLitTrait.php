@@ -59,7 +59,8 @@ trait VmLitTrait
                 foreach ($conds as $ct) {
                     $code[] = [VmOp::PUSH_V, $subj];
                     $this->compileExpr($ct, $code);
-                    $code[] = [VmOp::EQ];          // $subj == cond
+                    // PHP match 采用严格比较（===），不是 switch 的松散 ==！
+                    $code[] = [VmOp::IDENT];       // $subj === cond
                     $code[] = [VmOp::JNZ, 0];     // 命中 → 跳到结果块
                     $jnzIdx[] = count($code) - 1;
                 }
@@ -579,34 +580,22 @@ trait VmLitTrait
 
     /**
      * 含数组展开 [...$a, ...$b] 的数组字面量构造。
-     * 前导连续非展开元素用 ARRAY_MAKE 收束为基底数组，其后每个展开元素经
-     * ARRAY_SPREAD 并入（int 键重索引 / string 键后者覆盖），非展开元素经
-     * ARRAY_PUSH 追加（仅整数键；展开后的键化元素回退保正确）。
+     *
+     * 从空数组基底按源码顺序并入全部元素，完整对齐原生数组字面量语义：
+     *   - 展开元素经 ARRAY_SPREAD（int 键重索引 / string 键覆盖），包括首个元素
+     *     本身就是展开的情况（直接拿 $a 当基底会让 $a 的整数键不重索引）；
+     *   - 非展开无键元素经 ARRAY_PUSH 追加；
+     *   - 非展开键化元素（含展开后的 ['k'=>v] 或 [5=>v]，PHP 8.1+ 允许展开后字符串键）
+     *     经 INDEX_SET 写入（保留键名；数字字符串键由 PHP 原生数组键规则转换）。
+     * 全程在 VM 内完成，不再因展开后的键化元素抛 VmUnsupported 回退。
+     *
      * @param array<int,array{key:?array,val:array}> $elems
      * @param array<int,array<int,mixed>> $code
      */
     private function emitArraySpread(array $elems, array &$code): void
     {
-        $lead = 0;
+        $code[] = [VmOp::ARRAY_MAKE, 0];
         foreach ($elems as $e) {
-            $vt = $this->trimWs($e['val']);
-            $isSpread = $vt !== [] && ($vt[0] === '...' || (is_array($vt[0]) && $vt[0][0] === T_ELLIPSIS));
-            if ($isSpread) { break; }
-            $lead++;
-        }
-        for ($i = 0; $i < $lead; $i++) {
-            $this->emitArrayVal($elems[$i]['val'], $code);
-        }
-        if ($lead > 0) {
-            $code[] = [VmOp::ARRAY_MAKE, $lead];
-            $start = $lead;
-        } else {
-            // 首个元素即为展开：以其求值数组作为基底（其后从第二个元素处理，避免重复并入）
-            $this->compileExpr($this->stripEllipsis($elems[0]['val']), $code);
-            $start = 1;
-        }
-        for ($i = $start; $i < count($elems); $i++) {
-            $e = $elems[$i];
             $vt = $this->trimWs($e['val']);
             $isSpread = $vt !== [] && ($vt[0] === '...' || (is_array($vt[0]) && $vt[0][0] === T_ELLIPSIS));
             if ($isSpread) {
@@ -614,11 +603,15 @@ trait VmLitTrait
                 $code[] = [VmOp::ARRAY_SPREAD];
             } else {
                 if ($e['key'] !== null) {
-                    // PHP 对展开后键化元素（["k"=>$v]）的语义复杂，VM 暂不支持
-                    throw new VmUnsupported('VM 暂不支持展开之后的键化数组元素（已回退）');
+                    // INDEX_SET 栈约定为 [arr, key, val]（val 在栈顶）；
+                    // 先压 key 再压 val 也与原生"先求键、后求值"的顺序一致。
+                    $this->parseExpr($e['key'], $code);
+                    $this->emitArrayVal($e['val'], $code);
+                    $code[] = [VmOp::INDEX_SET];
+                } else {
+                    $this->emitArrayVal($e['val'], $code);
+                    $code[] = [VmOp::ARRAY_PUSH];
                 }
-                $this->emitArrayVal($e['val'], $code);
-                $code[] = [VmOp::ARRAY_PUSH];
             }
         }
     }
@@ -708,10 +701,9 @@ trait VmLitTrait
         if ($q === "'") {
             return str_replace(["\\'", '\\\\'], ["'", '\\'], $inner);
         }
-        // 双引号：理论上混淆后不会出现插值，但这里仍做安全处理
-        if (strpos($inner, '$') !== false) {
-            throw new VmUnsupported('VM 不支持双引号字符串插值（已回退）');
-        }
+        // T_CONSTANT_ENCAPSED_STRING 在词法层面就不含插值（真插值会被切成
+        // '"' + T_VARIABLE / T_CURLY_OPEN + T_ENCAPSED_AND_WHITESPACE 序列）。
+        // 纯字面量双引号串里出现 '$'（如 "a $ b"、"cost: 5$"）绝非插值，不得整文件回退。
         // 双引号转义全集（与 StringEncoder 方案 E 的 \xHH 输出对齐）
         return $this->unescapeDoubleQuoted($inner);
     }
@@ -819,7 +811,9 @@ trait VmLitTrait
                 case 'u':
                     if (preg_match('/^\{([0-9a-fA-F]+)\}/', substr($inner, $i + 2), $m)) {
                         $out .= $this->utf8Chr(hexdec($m[1]));
-                        $i += 2 + strlen($m[0]) + 2;
+                        // $m[0] 为 "{XXXX}"（已含花括号），连同 "\u" 共 2 + strlen($m[0]) 字节；
+                        // 原实现多加 +2 会吞掉紧随其后的两个字符。
+                        $i += 2 + strlen($m[0]);
                     } else {
                         $out .= '\\u'; $i += 2;
                     }

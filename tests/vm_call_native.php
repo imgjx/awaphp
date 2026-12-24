@@ -110,8 +110,8 @@ $cases = [
     'ref_preg'     => ['code', '$n = preg_match("/(\d+)-(\d+)/", "ab 12-34 cd", $m); echo $n . "|" . $m[1] . "," . $m[2] . "|";', [], true, ['preg_match']],
     'ref_count'    => ['code', '$out = str_replace("a", "b", "aaa", $cnt); echo $out . "|" . $cnt . "|";', [], true, ['str_replace']],
     'ref_in_func'  => ['code', 'function sorter($tag) { $a = [5, 2, 9]; sort($a); return $tag . implode(",", $a); } echo sorter("<") . ">|";', [], true, ['sort', 'implode']],
-    // 复杂左值（属性/下标）的 by-ref 调用：编译期回退 EVAL_STMT（natTbl 不含 sort），语义须与原生一致
-    'ref_complex'  => ['code', '$o = new stdClass(); $o->items = [2, 1]; sort($o->items); echo implode(",", $o->items) . "|";', [], true, ['implode']],
+    // 复杂左值（属性/下标）的 by-ref 调用：已支持 MAKE_REF_PROP 零回退编译（natTbl 含 sort），语义与原生一致
+    'ref_complex'  => ['code', '$o = new stdClass(); $o->items = [2, 1]; sort($o->items); echo implode(",", $o->items) . "|";', [], true, ['sort', 'implode']],
     'ref_sm'       => ['code', '$a = [3, 1, 2]; sort($a); echo implode(",", $a) . "|";', ['stateMachine' => true], true, ['sort', 'implode']],
     'ref_flatten'  => ['code', '$a = [3, 1, 2]; sort($a); echo implode(",", $a) . "|";', ['flatten' => true], true, ['sort', 'implode']],
 ];

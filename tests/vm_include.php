@@ -46,7 +46,8 @@ function runVm(string $mainFile, array $opts = [], string $cwd = ''): string
         'baseDir' => dirname($mainFile),
         'curFile' => $mainFile,
     ], $opts));
-    $tmp = tempnam(sys_get_temp_dir(), 'vminc') . '.php';
+    // 产物落在源码同目录（与真实混淆目录结构一致）：runtimeMagicPaths 下 __DIR__ 指向产物自身目录
+    $tmp = tempnam(dirname($mainFile), 'vminc_');
     file_put_contents($tmp, $art['php']);
     $cwd = $cwd !== '' ? $cwd : dirname($mainFile);
     $out = (string) shell_exec('cd ' . escapeshellarg($cwd) . ' && php ' . escapeshellarg($tmp) . ' 2>&1');

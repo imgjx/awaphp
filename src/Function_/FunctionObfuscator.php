@@ -116,6 +116,13 @@ final class FunctionObfuscator
         }
 
         $ctx['func'] = $map; // 供 FunctionCallEncoder 使用
+        // 跨文件 by-ref 函数名单（已映射到混淆后名称）：FunctionCallEncoder 不得把
+        // 这些函数的调用编码成 call_user_func（字符串回调按值传参，引用写回会丢失）。
+        $byRefNames = [];
+        if ($this->symbols !== null && method_exists($this->symbols, 'vmByRefFunctionNames')) {
+            $byRefNames = $this->symbols->vmByRefFunctionNames();
+        }
+        $ctx['func_byref'] = $byRefNames;
         $this->logger->debug('函数名混淆：' . count($map) . ' 个函数被重命名');
         return $tokens;
     }
@@ -129,6 +136,37 @@ final class FunctionObfuscator
         // 首个类之后的顶层函数全部漏收集——BUG B2）。
         $ranges = $this->classRanges($tokens);
         $n = count($tokens);
+        // 仅收集【全局命名空间】顶层函数：命名空间函数改名后 use function 导入、
+        // 全限定 T_NAME_QUALIFIED 调用（词法不是 T_STRING）、跨文件 call_user_func
+        // 字符串三者会分别指向不同名字。与工程模式保留类名一致，命名空间函数保留原名。
+        $curNs = '';
+        $nsAt = [];
+        for ($k = 0; $k < $n; $k++) {
+            $tk = $tokens[$k];
+            if (is_array($tk) && $tk[0] === T_NAMESPACE) {
+                $ni = Parser::nextSignificant($tokens, $k);
+                if ($ni >= 0 && $tokens[$ni] !== '\\'
+                    && !(is_array($tokens[$ni]) && $tokens[$ni][0] === T_NS_SEPARATOR)) {
+                    $ns = '';
+                    for ($m = $ni; $m < $n; $m++) {
+                        $mt = $tokens[$m];
+                        if (is_array($mt) && in_array($mt[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                            continue;
+                        }
+                        if (is_array($mt) && in_array($mt[0], [
+                            T_STRING, T_NS_SEPARATOR,
+                            T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED,
+                        ], true)) {
+                            $ns .= $mt[1];
+                            continue;
+                        }
+                        break;
+                    }
+                    $curNs = trim($ns, '\\');
+                }
+            }
+            $nsAt[$k] = $curNs;
+        }
         for ($i = 0; $i < $n; $i++) {
             $tok = $tokens[$i];
             if (!is_array($tok) || $tok[0] !== T_FUNCTION) {
@@ -136,6 +174,9 @@ final class FunctionObfuscator
             }
             if ($this->inRanges($ranges, $i)) {
                 continue; // 类/接口/trait/enum 内方法（闭包无名字段，天然落空）
+            }
+            if (($nsAt[$i] ?? '') !== '') {
+                continue; // 命名空间函数：保留原名以保跨文件 use function / FQCN 一致
             }
             $nameIdx = Parser::nextSignificant($tokens, $i);
             // function &foo() 返回引用形式：跳过 '&' 再取名

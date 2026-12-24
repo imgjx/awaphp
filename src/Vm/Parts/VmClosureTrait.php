@@ -66,7 +66,9 @@ trait VmClosureTrait
                     }
                     $byRef = false;
                     $t = $c->peek();
-                    if ($this->isAmpNotFollowedByVar($t) || $c->is('&')) {
+                    // `use (&$x)` 的 `&` 后紧跟变量，在 PHP 8 是
+                    // T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG（旧代码只认 NOT_FOLLOWED 与裸 '&'，误抛回退）。
+                    if ($this->isAmpFollowedByVar($t) || $this->isAmpNotFollowedByVar($t) || $c->is('&')) {
                         $c->next();
                         $byRef = true;
                     }
@@ -90,6 +92,11 @@ trait VmClosureTrait
 
         // ---- 函数体 ----
         if ($arrow) {
+            // 箭头函数可带返回类型：`fn(int $x): int => $x + 1`、`fn(): Foo\Bar => ...`。
+            // 光标在 ')' 之后，跳到 '=>' 即可（参数默认值中的表达式已由 parseParams 消费完）。
+            while (!$c->is(T_DOUBLE_ARROW) && !$c->eof()) {
+                $c->next();
+            }
             $c->expect(T_DOUBLE_ARROW);
             $bodyToks = $this->collectArrowBody($c);
         } else {

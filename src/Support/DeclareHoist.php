@@ -90,8 +90,9 @@ final class DeclareHoist
         // namespace X; / namespace X {（`namespace\foo()` 运算符形式没有空白，不会误配）
         // 允许 namespace 与名字之间、名字与终止符（;/{）之间夹注释：
         //   `namespace /* x */ app;` / `namespace app /* x */ ;` / `namespace app /* x */ {`
-        $ns = 'namespace' . $ws . '[A-Za-z_\x80-\xff\\\\][A-Za-z0-9_\x80-\xff\\\\]*' . $ws . '[;{]';
-        $ns = 'namespace' . $ws . '[A-Za-z_\x80-\xff\\\\][A-Za-z0-9_\x80-\xff\\\\]*' . $ws . '[;{]';
+        // 无名全局块 namespace { 也必须纳入前缀：否则守卫会被插到第一个括号式命名空间块之外，
+        // 触发 "Namespace declaration statement has to be the very first statement" / "No code may exist outside..."。
+        $ns = 'namespace' . $ws . '(?:[A-Za-z_\x80-\xff\\\\][A-Za-z0-9_\x80-\xff\\\\]*' . $ws . ')?[;{]';
 
         while (true) {
             if (!preg_match('/\A(' . $ws . ')(' . $declare . '|' . $ns . ')/is', $body, $mm)) {
@@ -120,48 +121,171 @@ final class DeclareHoist
      */
     public static function reconcile(string $code): string
     {
-        // v1.2.7：同 split()，用 token 定位真开标签，避免误匹配 HTML 里的 `<?=`。
-        $open = self::firstOpenTagOffset($code);
-        if ($open === null) {
+        // 全程基于 token_get_all 解析，不再用正则扫原始字符串：
+        // 旧正则 preg_replace_callback 会把【注释/文档字符串里的字面文本 "declare()"】
+        // （例如 LogicRewriter.php 注释中的 `declare() 内完全跳过`）当成真 declare 语句
+        // 抽到文件头，生成裸 `declare();` 导致 Parse error（anti_debug / anti_hook 壳回滚根因）。
+        try {
+            $raw = token_get_all($code);
+        } catch (Throwable) {
             return $code;
         }
-        $openEnd = $open[0] + $open[1];
-        $prefix  = substr($code, 0, $openEnd);   // "<?php"（含可能的尾部空白待后处理）
-        $rest    = substr($code, $openEnd);
-
-        $ws       = '(?:[ \t\r\n]|\/\*.*?\*\/|\/\/[^\n]*(?:\n|\z)|#[^\n]*(?:\n|\z))*';
-        // declare(...) ; —— 值必须是字面量，故用 [^;{}]* 限制在同一条语句内；
-        // 末尾用 $ws（含注释）而非 \s*，兼容 `declare(...) /* x */ ;` 形态。
-        $declare  = 'declare' . $ws . '\([^;{}]*\)' . $ws . ';';
-        // 允许 namespace 与名字之间有注释：`namespace /* x */ app;`
-        // 名字与终止符（;/{）之间也允许注释：`namespace app /* x */ ;` / `namespace app /* x */ {`
-        $ns       = 'namespace' . $ws . '[A-Za-z_\x80-\xff\\\\][A-Za-z0-9_\x80-\xff\\\\]*' . $ws . '[;{]';
-
-        // 开头已有的序言（连续 declare/ns，可含空白/注释），保持不变。
-        // 注意用 (?:ws|declare|ns)* 而非 \A(ws)(...)*：壳层守卫可能插在 <?php 之后、
-        // 序言之前，此时开头不再是空白，旧写法会整体失配并原样返回（不修复）。
-        if (!preg_match('/\A((?:' . $ws . '|' . $declare . '|' . $ns . ')*)/is', $rest, $mm)) {
+        $list = [];
+        $openIdx = -1;
+        foreach ($raw as $t) {
+            $id = is_array($t) ? (int) $t[0] : -1;
+            $txt = is_array($t) ? (string) $t[1] : (string) $t;
+            if ($openIdx < 0 && ($id === T_OPEN_TAG || $id === T_OPEN_TAG_WITH_ECHO)) {
+                $openIdx = count($list);
+            }
+            $list[] = [$id, $txt];
+        }
+        if ($openIdx < 0) {
             return $code;
         }
-        $prologue = $mm[1];
-        $body     = substr($rest, strlen($prologue));
+        $n = count($list);
+        // 1) 收集开标签后的前导序言（空白/注释 + 简单 declare(...); + namespace ...;/{）
+        $leadEnd = $openIdx + 1;
+        $lastKind = '';
+        while (true) {
+            $p = self::reconcileSkipTrivia($list, $leadEnd, $n);
+            $end = self::reconcileMatchStmt($list, $p, $n, $kind);
+            if ($end === null) {
+                break;
+            }
+            $leadEnd = $end;
+            $lastKind = $kind;
+        }
 
-        // 从正文里提取"被推后的" declare/ns 语句，移到 prologue 之后
+        // 2) 扫描正文（仅花括号深度 0 处，避免把函数内局部 declare(ticks=1) 搬走），
+        //    提取真实的 T_DECLARE / T_NAMESPACE 序言到文件头
         $moved = '';
-        $body  = preg_replace_callback(
-            '/(?:' . $declare . '|' . $ns . ')/is',
-            static function (array $x) use (&$moved): string {
-                $moved .= "\n" . $x[0];
-                return '';
-            },
-            $body,
-            -1,
-            $count
-        );
-        if ($count === 0) {
+        $removed = [];
+        $depth = 0;
+        $i = $leadEnd;
+        while ($i < $n) {
+            [$id, $txt] = $list[$i];
+            if ($id === -1) {
+                if ($txt === '{') { $depth++; }
+                elseif ($txt === '}') { $depth = max(0, $depth - 1); }
+            }
+            if ($depth === 0 && ($id === T_DECLARE || $id === T_NAMESPACE)) {
+                $end = self::reconcileMatchStmt($list, $i, $n, $kind);
+                if ($end !== null) {
+                    // 括号式 namespace X { 头只在最前序言中原位保留，绝不从正文中途搬运
+                    //（多段括号命名空间若被搬到前面会嵌套进前一段块，造成致命语法错误）。
+                    if ($kind === 'ns' && $list[$end - 1][1] === '{') {
+                        $i = $end;
+                        $depth++;
+                        continue;
+                    }
+                    $moved .= "\n" . self::reconcileJoinRange($list, $i, $end);
+                    for ($k = $i; $k < $end; $k++) {
+                        $removed[$k] = true;
+                    }
+                    $lastKind = $kind;
+                    $i = $end;
+                    continue;
+                }
+            }
+            $i++;
+        }
+        if ($moved === '') {
             return $code; // 无散落序言，原样返回（幂等）
         }
-        return rtrim($prefix) . "\n" . ltrim($prologue) . $moved . $body;
+
+        $out = '';
+        for ($k = 0; $k < $n; $k++) {
+            if (isset($removed[$k])) {
+                continue;
+            }
+            if ($k === $leadEnd) {
+                $out .= $moved;
+            }
+            $out .= $list[$k][1];
+        }
+        if ($leadEnd >= $n) {
+            $out .= $moved;
+        }
+        return $out;
+    }
+
+    /** 跳过空白与注释 token，返回下一个非 trivia 下标 */
+    private static function reconcileSkipTrivia(array $list, int $i, int $n): int
+    {
+        while ($i < $n) {
+            $id = $list[$i][0];
+            if ($id === T_WHITESPACE || $id === T_COMMENT || $id === T_DOC_COMMENT) {
+                $i++;
+                continue;
+            }
+            break;
+        }
+        return $i;
+    }
+
+    private static function reconcileJoinRange(array $list, int $a, int $b): string
+    {
+        $s = '';
+        for ($i = $a; $i < $b; $i++) {
+            $s .= $list[$i][1];
+        }
+        return $s;
+    }
+
+    /**
+     * 若下标 $i 处是一条简单 `declare(...);` 或 `namespace Name;` / `namespace Name {`，
+     * 返回语句结束（含 `;` 或 `{`）后的 token 下标；否则返回 null。不跨注释/字符串误配。
+     */
+    private static function reconcileMatchStmt(array $list, int $i, int $n, ?string &$kind): ?int
+    {
+        if ($i >= $n) { return null; }
+        $id = $list[$i][0];
+        if ($id === T_DECLARE) {
+            $p = self::reconcileSkipTrivia($list, $i + 1, $n);
+            if ($p >= $n || $list[$p][1] !== '(') { return null; }
+            $depth = 1;
+            $p++;
+            while ($p < $n && $depth > 0) {
+                $t = $list[$p][1];
+                if ($list[$p][0] === -1) {
+                    if ($t === '(') { $depth++; }
+                    elseif ($t === ')') { $depth--; }
+                    elseif ($t === ';' || $t === '{' || $t === '}') { return null; }
+                }
+                $p++;
+            }
+            if ($depth !== 0) { return null; }
+            $p = self::reconcileSkipTrivia($list, $p, $n);
+            if ($p < $n && $list[$p][0] === -1 && $list[$p][1] === ';') {
+                $kind = 'declare';
+                return $p + 1;
+            }
+            return null;
+        }
+        if ($id === T_NAMESPACE) {
+            $p = self::reconcileSkipTrivia($list, $i + 1, $n);
+            $sawName = false;
+            while ($p < $n) {
+                $pid = $list[$p][0];
+                if ($pid === T_STRING || $pid === T_NS_SEPARATOR || (defined('T_NAME_QUALIFIED') && $pid === T_NAME_QUALIFIED)) {
+                    $sawName = true;
+                    $p = self::reconcileSkipTrivia($list, $p + 1, $n);
+                    continue;
+                }
+                break;
+            }
+            // 括号全局命名空间 namespace { 允许无名字；其余 namespace 必须带名字
+            if (!$sawName && ($p >= $n || $list[$p][0] !== -1 || $list[$p][1] !== '{')) {
+                return null;
+            }
+            if ($p < $n && $list[$p][0] === -1 && ($list[$p][1] === ';' || $list[$p][1] === '{')) {
+                $kind = 'ns';
+                return $p + 1;
+            }
+            return null;
+        }
+        return null;
     }
 
     /**

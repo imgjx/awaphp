@@ -69,12 +69,18 @@ final class GzEncoder
             }
         }
         // ---- 按正确顺序拼接 + 随机化还原表达式 ----
-        $src .= '$p=' . $vars[0];
+        // 壳临时变量必须用独立拟真长名（与 AntiStrip 同理）：本壳代码常在嵌套 eval 或
+        // VM INCLUDE_RT 桥接闭包内执行，硬编码短变量 $p/$d/$f 会与所在局部作用域内同名
+        // 变量（甚至经引用绑定的帧变量）发生跨层覆盖。
+        $vP = $this->style->varName('gz-payload');
+        $vD = $this->style->varName('gz-data');
+        $vF = $this->style->varName('gz-func');
+        $src .= $vP . '=' . $vars[0];
         for ($j = 1; $j < count($parts); $j++) {
             $src .= '.' . $vars[$j];
         }
         $src .= ';';
-        $src .= $this->decodeExpr($propagate);
+        $src .= $this->decodeExpr($propagate, $vP, $vD, $vF);
         $out = "<?php " . $src;
         $this->logger->debug('已应用 GZ 压缩加壳 v2（分片=' . count($parts) . ' 诱饵=' . ($decoy ? 'on' : 'off') . '）');
         return $out;
@@ -88,18 +94,19 @@ final class GzEncoder
      * $propagate=true（载荷含顶层 return）时以 `return @eval(...)` 收尾，把 eval 的
      * 返回值透传到文件顶层（include 语义保持）。
      */
-    private function decodeExpr(bool $propagate = false): string
+    private function decodeExpr(bool $propagate = false, string $vP = '$p', string $vD = '$d', string $vF = '$f'): string
     {
         $form = $this->pick('gz-form', 0, 2);
         $ret = $propagate ? 'return ' : '';
         switch ($form) {
             case 0:
-                return '$d=gzinflate(base64_decode($p));' . $ret . '@eval($d);';
+                return $vD . '=gzinflate(base64_decode(' . $vP . '));' . $ret . '@eval(' . $vD . ');';
             case 1:
-                return '$d=base64_decode($p);' . $ret . '@eval(gzinflate($d));';
+                return $vD . '=base64_decode(' . $vP . ');' . $ret . '@eval(gzinflate(' . $vD . '));';
             default:
                 // 间接解压：gzinflate 藏进闭包，避免与 eval( 相邻的固定指纹
-                return '$d=base64_decode($p);$f=function($c){return gzinflate($c);};' . $ret . '@eval($f($d));';
+                return $vD . '=base64_decode(' . $vP . ');' . $vF . '=function($c){return gzinflate($c);};'
+                    . $ret . '@eval(' . $vF . '(' . $vD . '));';
         }
     }
 

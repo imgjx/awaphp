@@ -153,10 +153,17 @@ final class FunctionSplitter
 
         // 2) 判定每条语句是否可提取
         $assignAt = $this->assignMap($tokens);
+        $refRetMask = $this->byRefReturnFuncMask($tokens);
         $cand = [];
         foreach ($stmts as [$s, $e]) {
             $info = $this->analyze($tokens, $s, $e, $assignAt);
             if ($info !== null) {
+                // 引用返回函数（function &g()）体内的 return 不能提取成普通函数调用：
+                // 普通函数返回值不携带引用绑定，PHP 会报 Only variable references
+                // should be returned by reference 并静默退化为按值返回。
+                if ($info['kind'] === 'return' && isset($refRetMask[$s])) {
+                    continue;
+                }
                 $info['s'] = $s;
                 $info['e'] = $e;
                 $cand[] = $info;
@@ -340,6 +347,53 @@ final class FunctionSplitter
             $pos = $found + 1;
         }
         return $pos;
+    }
+
+    /**
+     * 标记所有引用返回函数（function &name / function &(...)）函数体覆盖的 token 下标。
+     * @param array<int,mixed> $tokens
+     * @return array<int,true>
+     */
+    private function byRefReturnFuncMask(array $tokens): array
+    {
+        $mask = [];
+        $n = count($tokens);
+        for ($i = 0; $i < $n; $i++) {
+            if (!Parser::isToken($tokens[$i]) || $tokens[$i][0] !== T_FUNCTION) {
+                continue;
+            }
+            $j = Parser::nextSignificant($tokens, $i);
+            if ($j <= $i || $j >= $n || Parser::text($tokens[$j]) !== '&') {
+                continue;
+            }
+            // 找到函数体开括号（跳过形参列表与返回类型）
+            $paren = 0;
+            $open = -1;
+            for ($k = $j + 1; $k < $n; $k++) {
+                $txt = Parser::text($tokens[$k]);
+                if ($txt === '(') { $paren++; continue; }
+                if ($txt === ')') { $paren = max(0, $paren - 1); continue; }
+                if ($paren === 0 && $txt === '{') { $open = $k; break; }
+                if ($paren === 0 && $txt === ';') { break; } // 接口/抽象方法签名
+            }
+            if ($open < 0) {
+                continue;
+            }
+            $depth = 0;
+            for ($k = $open; $k < $n; $k++) {
+                $txt = Parser::text($tokens[$k]);
+                if ($txt === '{') { $depth++; }
+                if ($txt === '}') {
+                    $depth--;
+                    if ($depth === 0) {
+                        for ($m = $open; $m <= $k; $m++) { $mask[$m] = true; }
+                        $i = $k;
+                        break;
+                    }
+                }
+            }
+        }
+        return $mask;
     }
 
     /**

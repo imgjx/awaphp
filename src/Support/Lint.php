@@ -81,8 +81,18 @@ final class Lint
                     $skipToSemi = true;
                     continue;
                 }
+                // 插值字符串里的 T_CURLY_OPEN（"{$x}"）/ T_DOLLAR_OPEN_CURLY_BRACES（"${x}"）
+                // 是数组 token（文本 '{' / '${'），它们配对的闭合 '}' 却是字符串字符 token——
+                // 若不把开括号计入 $depth，后续 '}' 会多减一次深度，把命名空间块提前判成已闭合，
+                // 进而把块内后续代码误判为「块外代码」导致 Lint::ok 假阴性、shell:vm 假回滚。
+                if ($t[0] === T_CURLY_OPEN || (defined('T_DOLLAR_OPEN_CURLY_BRACES') && $t[0] === T_DOLLAR_OPEN_CURLY_BRACES)) {
+                    if (!$skipToSemi) {
+                        $depth++;
+                    }
+                    continue;
+                }
                 if ($t[0] !== T_NAMESPACE) {
-                    if ($bracketMode && $nsDepth === -1 && $depth === 0) {
+                    if ($bracketMode && $nsDepth === -1 && $depth === 0 && !$skipToSemi) {
                         $outsideCode = true;
                     }
                     continue;
@@ -198,6 +208,16 @@ final class Lint
         file_put_contents($tmp, $code);
         $output = shell_exec('php -l ' . escapeshellarg($tmp) . ' 2>&1') ?: '';
         @unlink($tmp);
+        // 权威裁决交给 php -l（真编译器）：namespaceShapeOk 只是进程内快路径的启发式补判，
+        // 若 php -l 完整编译通过（输出 No syntax errors），应以 php -l 为准返回 ok=true，
+        // 绝不能在 php -l 报「No syntax errors」时硬编码返回 ok=false 造成上层误回滚。
+        $phpLOk = str_contains($output, 'No syntax errors')
+            && !str_contains($output, 'Errors parsing')
+            && !str_contains($output, 'PHP Fatal error')
+            && !str_contains($output, 'PHP Parse error');
+        if ($phpLOk) {
+            return ['ok' => true, 'output' => ''];
+        }
         return ['ok' => false, 'output' => $output];
     }
 }

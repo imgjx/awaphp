@@ -87,6 +87,12 @@ final class NameStyle
      */
     private array $reserved = [];
 
+    /** @var array<string,string> 用途标签 => 已认领变量名（同标签恒同名，不同标签同实例内绝不重名） */
+    private array $labelNames = [];
+
+    /** @var array<string,true> 已被 varName() 认领过的变量名（避免不同标签生日悖论撞名） */
+    private array $claimed = [];
+
     /** 登记一个不可再被 varName() 生成的变量名（如 `$connCursor`）。 */
     public function reserve(string $name): void
     {
@@ -96,18 +102,44 @@ final class NameStyle
         }
     }
 
-    /** 拟真变量名：$cache_handler / $reqState / $userbuffer */
+    /**
+     * 拟真变量名：$cache_handler / $reqState / $userbuffer
+     *
+     * 词池组合有限（约数万种），同一实例下为 5~10 个不同标签取名字时存在生日悖论撞名：
+     * 例如 EvalShell 的分片变量与最后的诱饵变量同名，诱饵赋值会把分片直接覆盖，
+     * 导致运行期 gzinflate 失败、被 @ 吞掉后「rc=0 零输出静默退出」（ultra 自举实测命中）。
+     * 故此处对同标签记忆同名、对首次生成的名字立即登记认领，保证同一 NameStyle 实例内
+     * 不同标签得到的变量名两两不同；实例级状态不跨文件累积，可复现性不变。
+     */
     public function varName(string $label): string
     {
+        if (isset($this->labelNames[$label])) {
+            return $this->labelNames[$label];
+        }
         for ($i = 0; $i < 32; $i++) {
             $name = $this->makeVarName($i === 0 ? $label : $label . '|v' . $i);
-            if (!isset($this->reserved[$name])) {
+            if (!isset($this->reserved[$name]) && !isset($this->claimed[$name])) {
+                $this->claimed[$name] = true;
+                $this->labelNames[$label] = $name;
                 return $name;
             }
         }
-        // 极端情况下（词池组合恰好全被占用）：追加确定性数字后缀兜底
+        // 极端情况下（词池组合恰好全被占用）：追加确定性数字后缀兜底（同样避让已占用名）
         $base = ltrim($this->makeVarName($label), '$');
-        return '$' . $base . '_' . $this->salt->deriveInt($label . '|sfx', 100, 999);
+        for ($k = 0; $k < 64; $k++) {
+            $cand = '$' . $base . '_' . ($k === 0
+                ? $this->salt->deriveInt($label . '|sfx', 100, 999)
+                : $this->salt->deriveInt($label . '|sfx|' . $k, 1000, 9999));
+            if (!isset($this->reserved[$cand]) && !isset($this->claimed[$cand])) {
+                $this->claimed[$cand] = true;
+                $this->labelNames[$label] = $cand;
+                return $cand;
+            }
+        }
+        $name = '$' . $base . '_v_' . $this->salt->deriveHex($label . '|uniq', 8);
+        $this->claimed[$name] = true;
+        $this->labelNames[$label] = $name;
+        return $name;
     }
 
     private function makeVarName(string $label): string

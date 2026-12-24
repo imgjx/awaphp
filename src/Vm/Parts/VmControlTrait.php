@@ -99,6 +99,7 @@ trait VmControlTrait
         array_pop($this->ctxStack);
         $code[] = [VmOp::JMP, $start - (count($code) + 1)];
         $this->patch($code, $jz);
+        $this->patchContinues($lid, $code);
         $this->patchBreaks($lid, $code);
     }
 
@@ -783,18 +784,19 @@ trait VmControlTrait
             }
             $pc = new Cursor($part);
             $pc->skipWs();
-            if (!$pc->is(T_STRING)) {
-                continue; // 非常规形式：跳过该常量定义
+            if (!$this->isConstNameToken($pc->peek())) {
+                throw VmUnsupported::fileLevel('const 常量名不是合法标识符');
             }
-            $pname = $pc->expectText(T_STRING);
-            $this->constNames[$pname] = true;
+            $pname = (string) $pc->next()[1];
+            $cKey = $this->curNs !== '' ? $this->curNs . '\\' . $pname : $pname;
+            $this->constNames[$pname] = $cKey;
             $pc->skipWs();
             if (!$pc->is('=')) {
                 continue;
             }
             $pc->next();
             $this->compileExpr($pc->collectUntilEnd(), $code);
-            $code[] = [VmOp::DEFINE, $pname];
+            $code[] = [VmOp::DEFINE, $cKey];
         }
     }
 
@@ -906,7 +908,8 @@ trait VmControlTrait
      *
      * 语义：
      *  - break N：从最内层【可中断结构】（switch 或 loop）向外数第 N 层，跳到其末尾；
-     *  - continue N：只数【循环】（switch 不算 continue 目标），跳到该循环的 cont 点。
+     *  - continue N：按包含 switch 在内的层级数第 N 层；目标是 switch 时等价 break 该 switch
+     *    （PHP 原生 switch 内 continue 1 的语义），目标是 loop 时跳到该循环 cont 点。
      * 层数超出栈深度时忽略（PHP 会 fatal，这里选择宽容）。
      *
      * @param array<int,array<int,mixed>> $code
@@ -938,24 +941,21 @@ trait VmControlTrait
                 $this->pendingBreaks[] = ['idx' => $m, 'lid' => $top['id']];
             }
         } else {
-            // continue 只作用于循环（switch 不构成 continue 目标）
-            $found = 0;
-            $lid = null;
-            for ($i = count($this->ctxStack) - 1; $i >= 0; $i--) {
-                if ($this->ctxStack[$i]['k'] === 'loop') {
-                    $found++;
-                    if ($found === $level) {
-                        $lid = $this->ctxStack[$i]['id'];
-                        break;
-                    }
-                }
-            }
-            if ($lid === null) {
-                // 不在循环内 / 层数超出：忽略
+            // continue N 与 break N 一样按 ctxStack（含 switch）数层级，与 PHP 原生一致：
+            //  - 落在 switch 上（N=1 在最内层 switch，或 N>=2 落在第 N 层 switch）：等价于 break 该 switch
+            //    （PHP 原生 continue 1 落在 switch 上即 "equivalent to break"）；
+            //  - 落在 loop 上：跳到该循环 cont 点（for/foreach 先自增再判条件，while 回条件）。
+            $idx = count($this->ctxStack) - $level;
+            $top = $idx >= 0 ? $this->ctxStack[$idx] : null;
+            if ($top === null) {
+                // 层数超出栈深度：忽略（与上方 break 分支的宽容策略一致）
+            } elseif ($top['k'] === 'switch') {
+                $code[] = [VmOp::JMP, 0];
+                $this->pendingSwBreaks[] = ['idx' => $m, 'sw' => $top['id']];
             } else {
                 $code[] = [VmOp::JMP, 0];
                 // continue 先记录占位，待循环体编译完、cont 目标确定后再回填（支持 for/foreach 的自增步）
-                $this->pendingContinues[] = ['idx' => $m, 'lid' => $lid];
+                $this->pendingContinues[] = ['idx' => $m, 'lid' => $top['id']];
             }
         }
         if ($c->is(';')) {

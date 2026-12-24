@@ -39,7 +39,7 @@ final class FunctionCallEncoder
         $obfNames = array_fill_keys(array_values($ctx['func']), true);
         $enc = (bool) $config->get('func_call_enc');
         // B5a：本文件中声明了引用参数的函数，其调用点不编码
-        $byRefFuncs = $this->byRefFunctions($tokens);
+        $byRefFuncs = $this->byRefFunctions($tokens) + (array) ($ctx['func_byref'] ?? []);
         // 被调函数的**声明命名空间**（混淆名 => 命名空间，全局为 ''）。
         //
         // 为什么必须有：`call_user_func('name', …)` 里的字符串是**绝对**函数名，PHP 不会

@@ -19,8 +19,12 @@
  *   3. 文件顶层发射真实类桩（带命名空间 / use / extends / 属性 / 常量 / 原文方法签名），
  *      方法体统一委托到全局 `__awa_vmmethod()`。
  *
- * 已知边界（不影响 TP8 常用写法，已在教程中说明）：
- *   - 方法返回引用（function &foo）暂按值返回；
+     * 纯 trait 文件同样发射真实 trait 桩（trait 在 PHP 中也是必须真实存在的符号，
+     * 否则其他文件 `use MyTrait;` 会直接 fatal），trait 方法体委托到本程序类表中
+     * 对应 trait 名下的字节码段。
+     *
+     * 已知边界（不影响 TP8 常用写法，已在教程中说明）：
+     *   - 方法返回引用（function &foo）暂按值返回；
  *   - 方法形参按引用传参（&$x）在委托层无法回写（PHP8 func_get_args 返回副本）；
  *   - 类上的 final / abstract 修饰符与类级 #[属性] 暂不在桩中复刻（方法级不需要）。
  */
@@ -32,24 +36,65 @@ final class ClassPreservingVm
     /** 判断源码是否含顶层类/接口/trait 声明（决定是否需要类保留模式）。 */
     public static function hasClasses(string $code): bool
     {
-        $toks = self::tokenizeOffsets($code);
-        $depth = 0;
-        foreach ($toks as $t) {
-            $type = is_array($t) ? $t[0] : null;
-            if ($type === T_CLASS || $type === T_INTERFACE || $type === T_TRAIT) {
-                // 顶层（不在函数/类体内）的类声明才算
-                if ($depth === 0) {
-                    return true;
-                }
+        return self::collectRealClasses($code) !== [];
+    }
+
+    /**
+     * 解析 namespace 声明头（支持分号式与花括号式）。
+     * 非 namespace 声明（如相对名 namespace\Foo）返回 null。
+     * @param array<int,array{0:int|null,1:string,2:int}> $toks
+     * @return array{ns:string,bracket:bool,end:int}|null end 为 ';' 或 '{' 的下标
+     */
+    private static function parseNamespaceAt(array $toks, int $i): ?array
+    {
+        $n = count($toks);
+        $ns = '';
+        for ($j = $i + 1; $j < $n; $j++) {
+            $tt = $toks[$j];
+            $ttype = $tt[0];
+            if ($ttype !== null && in_array($ttype, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                continue;
             }
-            if ($type === T_FUNCTION || $type === T_CLASS || $type === T_INTERFACE || $type === T_TRAIT) {
-                // 进入函数/类体，depth 在下方括号匹配中处理
+            if ($ttype === T_STRING || $ttype === T_NS_SEPARATOR) {
+                $ns .= $tt[1];
+                continue;
             }
-            if (is_string($t[1] ?? null) && ($t[1] === '{' || $t[1] === '}')) {
-                $depth += ($t[1] === '{') ? 1 : -1;
+            if ($ttype === T_NAME_QUALIFIED || $ttype === T_NAME_FULLY_QUALIFIED) {
+                $ns = ltrim($tt[1], '\\');
+                continue;
             }
+            if (self::isChar($tt, ';')) {
+                return ['ns' => trim($ns, '\\'), 'bracket' => false, 'end' => $j];
+            }
+            if (self::isChar($tt, '{')) {
+                return ['ns' => trim($ns, '\\'), 'bracket' => true, 'end' => $j];
+            }
+            return null;
+        }
+        return null;
+    }
+
+    /** 判断 T_CLASS 是否匿名类（new class）或类名常量（Foo::class）。 */
+    private static function isNonDeclClassToken(array $toks, int $i): bool
+    {
+        for ($k = $i - 1; $k >= 0; $k--) {
+            $tt = $toks[$k];
+            $ttype = $tt[0];
+            if ($ttype !== null && in_array($ttype, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                continue;
+            }
+            return $ttype === T_NEW || $ttype === T_DOUBLE_COLON;
         }
         return false;
+    }
+
+    /** 统计花括号开括号（含字符串插值 {$x} / ${x} 的隐式开括号）。 */
+    private static function isBraceOpen(array $tt): bool
+    {
+        $t = $tt[0];
+        return self::isChar($tt, '{')
+            || $t === T_CURLY_OPEN
+            || (defined('T_DOLLAR_OPEN_CURLY_BRACES') && $t === T_DOLLAR_OPEN_CURLY_BRACES);
     }
 
     /**
@@ -69,23 +114,30 @@ final class ClassPreservingVm
         $srcPlain = preg_replace('/^\s*<\?php/i', '', $src, 1);
         $srcPlain = preg_replace('/\?>\s*$/', '', $srcPlain);
 
+
         if (!class_exists(VmRuntimeGenerator::class, false)) {
             require_once __DIR__ . '/RuntimeGenerator.php';
         }
+        // 收集真实类：短名 -> FQN（短名用于匹配 program 字节码键；FQN 用于真实实例化与桩）
+        $realMap = self::collectRealClasses($src);
+        if ($realMap === []) {
+            return null;
+        }
+        $opts['allowExternalTraits'] = true;
+        // 真实类/trait/接口在产物中都有 PHP 桩，编译器据此放行单语句 scoped EVAL_STMT
+        // （携带当前类 FQCN 作用域，eval 内 self/static/parent 与私有成员均可用）。
+        $opts['preservedRealClasses'] = $realMap;
         $rg = new VmRuntimeGenerator($salt);
         try {
             $art = $rg->buildArtifact($srcPlain, $opts);
         } catch (Throwable $e) {
+            if (getenv('OBF_VM_DEBUG')) {
+                fwrite(STDERR, '[CPV_FALLBACK] buildArtifact 失败：' . $e->getMessage() . "\n");
+            }
             return null;
         }
         $program = $art['program'];
         if (empty($program['classes'])) {
-            return null;
-        }
-
-        // 收集真实类：短名 -> FQN（短名用于匹配 program 字节码键；FQN 用于真实实例化与桩）
-        $realMap = self::collectRealClasses($src);
-        if ($realMap === []) {
             return null;
         }
 
@@ -149,11 +201,14 @@ final class ClassPreservingVm
             //    在 VM 类分支 `if(isset($<pVar>['classes'][$cls])){` 之前插入真实类分支，
             //    使真实类走 ReflectionClass 实例化（保留框架 class_exists / new $class / DI 兼容）。
             //    必须用重命名后的 $pVar 匹配（原 $___P___ 已被重命名）。
+            // 真实类分支同样必须先经 BINDARGS 规范化实参：解包 PUSH_REF 句柄、
+            // 展开 __vmspread__ 并重排 __vmnamed__，否则构造器会收到句柄数组或丢参。
             $patchNewObj = "if(isset(\$GLOBALS['__awa_realcls_{$uid}'][\$cls])){"
+                . "\$___NOCV___=null;[\$args,]=\$___BINDARGS___(\$args,null,\$___NOCV___);"
                 . "return (new \\ReflectionClass(\$GLOBALS['__awa_realcls_{$uid}'][\$cls]))->newInstanceArgs(\$args);}"
                 . "if(isset(\$" . $pVar . "['classes'][\$cls])){";
             $php = preg_replace(
-                '/if\(isset\(\$' . preg_quote($pVar, '/') . "\['classes'\]\[\$cls\]\)\)\{/",
+                '/if\(isset\(\$' . preg_quote($pVar, '/') . "\['classes'\]\[\\\$cls\]\)\)\{/",
                 $patchNewObj,
                 $php,
                 1
@@ -166,22 +221,130 @@ final class ClassPreservingVm
         // 包进全局命名空间块 `namespace { ... }`，避免 "No code may exist outside of namespace"。
         $stubs = self::emitStubs($src, $realMap, $uid);
 
+        // 顶层具名函数原生桩：与类桩共用同一 $run/$prog 暴露机制（独立全局键名），
+        // 使顶层函数可被跨文件调用、use function、字符串回调与 function_exists 找到。
+        if (!class_exists('FunctionStubber', false)) {
+            require_once __DIR__ . '/FunctionStubber.php';
+        }
+        $fuid = 'f' . substr(sha1('fn#' . $uid . '#' . $src), 0, 10);
+        $fp = FunctionStubber::prepare($php, $program, $src, $fuid);
+        if ($fp !== null) {
+            $php = $fp['php'];
+            $wrapTail = $stubs['blockMode'] || $fp['hasNs'];
+            $classPart = $stubs['code'];
+            if ($fp['hasNs'] && !$stubs['blockMode'] && trim($classPart) !== '') {
+                $classPart = "namespace {\n" . $classPart . "\n}\n";
+            }
+            $preReq = trim((string) ($opts['preStubRequires'] ?? ''));
+            $hoistOut = $preReq === '' ? '' : ($wrapTail ? "namespace {\n" . $preReq . "\n}\n" : $preReq . "\n");
+            return "<?php\n" . $hoistOut . $classPart . "\n" . $fp['groups'] . "\n"
+                . ($wrapTail ? "namespace {\n" : '')
+                . $fp['globalStubs'] . $fp['delegate'] . "\n" . self::delegateFn($uid) . "\n" . $php . "\n"
+                . ($wrapTail ? "}\n" : '');
+        }
+
         // 纯全局文件（无任何带命名空间的类）：类桩与运行时都平铺在顶层，绝不能加
         // `namespace { }` —— 括号式命名空间一旦出现，文件里所有代码都必须进块，
         // 平铺的类声明会让 PHP 直接报 "Namespace declaration statement has to be the
         // very first statement"。只有当桩里确实用了 namespace 块时才包全局块。
         $wrapTail = $stubs['blockMode'];
-        return "<?php\n" . $stubs['code'] . "\n"
+        $preReq = trim((string) ($opts['preStubRequires'] ?? ''));
+            $hoistOut = $preReq === '' ? '' : ($wrapTail ? "namespace {\n" . $preReq . "\n}\n" : $preReq . "\n");
+        return "<?php\n" . $hoistOut . $stubs['code'] . "\n"
             . ($wrapTail ? "namespace {\n" : '')
             . self::delegateFn($uid) . "\n" . $php . "\n"
             . ($wrapTail ? "}\n" : '');
+    }
+
+    /**
+     * 从【未经混淆的原始源码】提取顶层静态 require_once / include_once 语句。
+     * CPV 真实类桩（含 use Trait / extends）在产物顶部先于 VM main 声明，
+     * 必须把这些一次性包含提前到桩之前原生执行；由于 require_once/include_once
+     * 按真实路径幂等去重，原语句在后续主流程中再次执行也只会返回 true。
+     */
+    public static function extractOriginalOnceIncludes(string $code): string
+    {
+        $toks = self::tokenizeOffsets($code);
+        $n = count($toks);
+        $depth = 0;
+        $topDepth = 0;
+        $nsStack = [];
+        $seen = [];
+        $out = [];
+        for ($i = 0; $i < $n; $i++) {
+            $tt = $toks[$i];
+            $type = $tt[0];
+            if ($type === T_NAMESPACE && ($nsInfo = self::parseNamespaceAt($toks, $i)) !== null) {
+                if ($nsInfo['bracket']) {
+                    $nsStack[] = [$depth, $topDepth];
+                    $depth++;
+                    $topDepth = $depth;
+                } else {
+                    $topDepth = 0;
+                }
+                $i = $nsInfo['end'];
+                continue;
+            }
+            if (self::isChar($tt, '{')) { $depth++; continue; }
+            if (self::isChar($tt, '}')) {
+                $depth = max(0, $depth - 1);
+                while ($nsStack !== [] && $depth === $nsStack[count($nsStack) - 1][0]) {
+                    $topDepth = $nsStack[count($nsStack) - 1][1];
+                    array_pop($nsStack);
+                }
+                continue;
+            }
+            if ($depth !== $topDepth || !in_array($type, [T_REQUIRE_ONCE, T_INCLUDE_ONCE], true)) {
+                continue;
+            }
+            for ($k = $i - 1; $k >= 0; $k--) {
+                $pt = $toks[$k][0];
+                if ($pt !== null && in_array($pt, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) { continue; }
+                if ($pt === T_OBJECT_OPERATOR || $pt === T_DOUBLE_COLON) { continue 2; }
+                break;
+            }
+            $pd = 0;
+            $semiIdx = -1;
+            $hasAtom = false;
+            $valid = true;
+            for ($j = $i + 1; $j < $n; $j++) {
+                $tj = $toks[$j];
+                $tjType = $tj[0];
+                if (self::isChar($tj, '(') || self::isChar($tj, '[')) { $pd++; continue; }
+                if (self::isChar($tj, ')') || self::isChar($tj, ']')) {
+                    if ($pd === 0) { $valid = false; break; }
+                    $pd--;
+                    continue;
+                }
+                if (self::isChar($tj, ';') && $pd === 0) { $semiIdx = $j; break; }
+                if (self::isChar($tj, '{') || self::isChar($tj, ',') || $tjType === T_DOUBLE_COLON) { $valid = false; break; }
+                if ($tjType !== null && in_array($tjType, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) { continue; }
+                if (in_array($tjType, [T_CONSTANT_ENCAPSED_STRING, T_DIR, T_FILE], true) || self::isChar($tj, '.') || self::isChar($tj, '(') || self::isChar($tj, ')')) {
+                    if ($tjType === T_CONSTANT_ENCAPSED_STRING || $tjType === T_DIR || $tjType === T_FILE) { $hasAtom = true; }
+                    continue;
+                }
+                $valid = false;
+                break;
+            }
+            if (!$valid || $semiIdx < 0 || !$hasAtom) {
+                continue;
+            }
+            $stmt = trim(substr($code, $tt[2], $toks[$semiIdx][2] - $tt[2] + 1));
+            $key = preg_replace('/\s+/', '', $stmt);
+            if (!isset($seen[$key])) {
+                $seen[$key] = true;
+                $out[] = $stmt;
+            }
+            $i = $semiIdx;
+        }
+        return $out === [] ? '' : implode("\n", $out);
     }
 
     /** 全局委托函数（定义于文件顶层，被真实类桩方法调用）。名称带 uid，避免多文件重声明。 */
     private static function delegateFn(string $uid): string
     {
         return <<<PHP
-function __awa_vmmethod_{$uid}(string \$cls, string \$m, array \$args, \$thisObj) {
+function &__awa_vmmethod_{$uid}(string \$cls, string \$m, array \$args, \$thisObj, \$calledCls = null) {
     \$run = \$GLOBALS['__awa_run_{$uid}'] ?? null;
     \$prog = \$GLOBALS['__awa_prog_{$uid}'] ?? null;
     if (\$run === null || \$prog === null) { return null; }
@@ -199,7 +362,17 @@ function __awa_vmmethod_{$uid}(string \$cls, string \$m, array \$args, \$thisObj
         \$pad = \$GLOBALS['__awa_pad_{$uid}'] ?? null;
         if (\$pad !== null) { \$args = \$pad(\$spec, \$args); }
     }
-    \$vv = ['\$this' => \$thisObj];
+    // trait 方法的 self:: / parent:: 作用域：取运行期方法声明类（使用方类），
+    // 而非桩传入的 trait 名；static:: 在无 called 栈时回退到对象实际类。
+    \$called = (is_string(\$calledCls) && \$calledCls !== '') ? \$calledCls : (\$thisObj !== null && is_object(\$thisObj) ? get_class(\$thisObj) : \$cls);
+    // 静态 trait 方法（\$thisObj 为 null）的 self 作用域是使用方类（calledCls），不是 trait 自身名
+    \$selfCls = \$thisObj !== null && is_object(\$thisObj) ? get_class(\$thisObj) : \$called;
+    if (is_object(\$thisObj) && method_exists(\$thisObj, \$m)) {
+        try {
+            \$selfCls = (new \\ReflectionMethod(\$thisObj, \$m))->getDeclaringClass()->getName();
+        } catch (\\Throwable \$e) {}
+    }
+    \$vv = ['\$this' => \$thisObj, "\\x01selfcls" => \$selfCls, "\\x01calledcls" => \$called];
     \$r = \$run(\$seg, \$vv, \$thisObj, \$args, false, \$et);
     // by-ref 形参写回：桩层传入的 \$args 元素是【对调用方变量的引用】（见 emitStubs 的
     // 引用形参处理），帧跑完后把形参槽位的最终值赋回该元素即写穿到调用方。
@@ -212,6 +385,9 @@ function __awa_vmmethod_{$uid}(string \$cls, string \$m, array \$args, \$thisObj
             if (\$slot !== '' && array_key_exists(\$slot, \$vv)) { \$args[\$i] = \$vv[\$slot]; }
         }
     }
+    // 引用返回方法（function &m）在帧内 return 桥把 \x01rr 重绑为返回左值的引用；
+    // 键存在即直接交还引用，普通方法按值返回 \$r（局部变量，无 Only variables 警告）。
+    if (array_key_exists("\\x01rr", \$vv)) { return \$vv["\\x01rr"]; }
     return \$r;
 }
 PHP;
@@ -226,69 +402,51 @@ PHP;
         $toks = self::tokenizeOffsets($code);
         $map = [];
         $curNs = '';
-        $depth = 0;          // 顶层结构括号深度
-        $stack = [];         // 记录每个 { 对应的起点类型
-        $i = 0;
+        $depth = 0;
+        $topDepth = 0;       // 当前命名空间顶层语句所在的 brace 深度（括号命名空间内为 1）
+        $nsStack = [];       // 括号命名空间栈：[closeDepth, prevNs, prevTop]
         $n = count($toks);
-        while ($i < $n) {
-            $t = $toks[$i];
-            $type = is_array($t) ? $t[0] : null;
-            $text = is_array($t) ? $t[1] : $t[1];
-            if ($type === T_NAMESPACE) {
-                // namespace A\B; 或 namespace A\B { ... }
-                $j = $i + 1;
-                $ns = '';
-                while ($j < $n) {
-                    $tt = $toks[$j];
-                    if (is_array($tt) && in_array($tt[0], [T_STRING, T_NS_SEPARATOR], true)) {
-                        $ns .= $tt[1];
-                        $j++;
-                    } elseif (is_array($tt) && in_array($tt[0], [T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED], true)) {
-                        // PHP 8：限定名被合并为单个令牌（如 namespace app\controller）
-                        $ns = ltrim($tt[1], '\\');
-                        $j++;
-                    } elseif (self::isChar($tt, ';')) {
-                        $curNs = $ns;
-                        $i = $j + 1;
-                        continue 2;
-                    } elseif (self::isChar($tt, '{')) {
-                        $curNs = $ns;
-                        break;
-                    } elseif ($tt[0] === null || in_array($tt[0] ?? -1, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
-                        // 跳过 namespace 与名称之间的空白 / 注释
-                        $j++;
-                    } else {
-                        break;
-                    }
+        for ($i = 0; $i < $n; $i++) {
+            $tt = $toks[$i];
+            $type = $tt[0];
+            if ($type === T_NAMESPACE && ($nsInfo = self::parseNamespaceAt($toks, $i)) !== null) {
+                $curNs = $nsInfo['ns'];
+                if ($nsInfo['bracket']) {
+                    // 括号命名空间不允许嵌套，关闭块后回到全局命名空间
+                    $nsStack[] = [$depth, '', $topDepth];
+                    $depth++;
+                    $topDepth = $depth;
+                } else {
+                    $topDepth = 0;
                 }
+                $i = $nsInfo['end'];
+                continue;
             }
-            if (($type === T_CLASS || $type === T_INTERFACE || $type === T_TRAIT) && $depth === 0) {
-                // 收集类名（紧随其后的 T_STRING）
+            if (($type === T_CLASS || $type === T_INTERFACE || $type === T_TRAIT)
+                && $depth === $topDepth
+                && !self::isNonDeclClassToken($toks, $i)) {
+                // 类名必须是紧邻（仅隔空白/注释）的 T_STRING；new class(...) 等不会误判
                 $j = $i + 1;
-                $name = null;
-                while ($j < $n) {
-                    $tt = $toks[$j];
-                    if (is_array($tt) && $tt[0] === T_STRING) {
-                        $name = $tt[1];
-                        break;
-                    }
-                    if ((self::isChar($tt, '{') || self::isChar($tt, ';'))) {
-                        break;
-                    }
+                while ($j < $n && $toks[$j][0] !== null && in_array($toks[$j][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
                     $j++;
                 }
-                if ($name !== null) {
+                if ($j < $n && $toks[$j][0] === T_STRING) {
+                    $name = $toks[$j][1];
                     $fqn = $curNs !== '' ? $curNs . '\\' . $name : $name;
-                    // 同时以短名与 FQN 为键：VM 内部 NEWOBJ 既可能传短名（如 'Shop'）
-                    // 也可能传 FQN（如 'app\controller\Shop'），两种都映射到真实 FQN。
                     $map[$name] = $fqn;
                     $map[$fqn]  = $fqn;
                 }
             }
-            if (is_string($text) && ($text === '{' || $text === '}')) {
-                $depth += ($text === '{') ? 1 : -1;
+            if (self::isBraceOpen($tt)) {
+                $depth++;
+            } elseif (self::isChar($tt, '}')) {
+                $depth = max(0, $depth - 1);
+                if ($nsStack !== [] && $nsStack[count($nsStack) - 1][0] === $depth) {
+                    $fr = array_pop($nsStack);
+                    $curNs = $fr[1];
+                    $topDepth = $fr[2];
+                }
             }
-            $i++;
         }
         return $map;
     }
@@ -379,127 +537,110 @@ PHP;
         $depth = 0;
         $classes = [];        // [['short','fqn','headStart','bodyOpen','bodyClose','ns']]
 
-        $i = 0;
-        while ($i < $n) {
-            $t = $toks[$i];
-            $type = is_array($t) ? $t[0] : null;
-            $text = is_array($t) ? $t[1] : $t[1];
-            if ($type === T_NAMESPACE) {
-                $j = $i + 1;
-                $ns = '';
-                while ($j < $n) {
-                    $tt = $toks[$j];
-                    if (is_array($tt) && in_array($tt[0], [T_STRING, T_NS_SEPARATOR], true)) {
-                        $ns .= $tt[1];
-                        $j++;
-                    } elseif (is_array($tt) && in_array($tt[0], [T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED], true)) {
-                        $ns = ltrim($tt[1], '\\');
-                        $j++;
-                    } elseif ((self::isChar($tt, '{') || self::isChar($tt, ';'))) {
-                        $curNs = $ns;
-                        $i = ($tt === ';') ? $j + 1 : $j; // 进入 bracketed 不跳过 '{' 体
-                        continue 2;
-                    } elseif ($tt[0] === null || in_array($tt[0] ?? -1, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
-                        // 跳过 namespace 与名称之间的空白 / 注释
-                        $j++;
-                    } else {
-                        break;
-                    }
+        $topDepth = 0;
+        $nsStack = [];        // [closeDepth, prevNs, prevTop]
+        for ($i = 0; $i < $n; $i++) {
+            $tt = $toks[$i];
+            $type = $tt[0];
+            if ($type === T_NAMESPACE && ($nsInfo = self::parseNamespaceAt($toks, $i)) !== null) {
+                $curNs = $nsInfo['ns'];
+                if ($nsInfo['bracket']) {
+                    $nsStack[] = [$depth, '', $topDepth];
+                    $depth++;
+                    $topDepth = $depth;
+                } else {
+                    $topDepth = 0;
                 }
+                $i = $nsInfo['end'];
+                continue;
             }
-            if ($type === T_USE && $depth === 0) {
-                // 只收集【命名空间导入】use：`use A\B;` / `use function f;` / `use A\{B,C};`。
-                // 闭包的 `function () use ($n): \Generator { ... }` 也是 T_USE，但它出现在
-                // 表达式里（深度>0）或紧跟 `(`，若被当成导入语句收集，会把闭包片段
-                // `use ($n): \Generator { for (...) ...` 原样搬到命名空间块首部 →
-                // "syntax error, unexpected token "(""。故双重判定：深度 0 且 use 后不是 `(`。
+            if ($type === T_USE && $depth === $topDepth) {
+                // 只收集命名空间导入 use（跳过闭包 use ($x)）
                 $k2 = $i + 1;
-                while ($k2 < $n) {
-                    $tk = $toks[$k2];
-                    $tkType = is_array($tk) ? $tk[0] : null;
-                    if ($tkType === T_WHITESPACE || $tkType === T_COMMENT || $tkType === T_DOC_COMMENT) {
-                        $k2++;
-                        continue;
-                    }
-                    break;
+                while ($k2 < $n && $toks[$k2][0] !== null && in_array($toks[$k2][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                    $k2++;
                 }
-                $isClosureUse = ($k2 < $n) && self::isChar($toks[$k2], '(');
-                if ($isClosureUse) {
-                    $i++;
+                if ($k2 < $n && self::isChar($toks[$k2], '(')) {
                     continue;
                 }
                 $j = $i;
                 $u = '';
                 while ($j < $n) {
-                    $tt = $toks[$j];
-                    $u .= is_array($tt) ? $tt[1] : $tt[1];
-                    if (self::isChar($tt, ';')) {
-                        // $u 已含结尾 ';'，这里只规整空白，不能再补一个 ';'（否则 `use A;;`）。
+                    $u .= $toks[$j][1];
+                    if (self::isChar($toks[$j], ';')) {
                         $u = rtrim($u);
-                        if (!isset($seenByNs[$curNs])) {
-                            $seenByNs[$curNs] = [];
-                        }
                         if (!isset($seenByNs[$curNs][$u])) {
                             $seenByNs[$curNs][$u] = true;
                             $usesByNs[$curNs][] = $u;
                         }
-                        $i = $j + 1;
+                        $i = $j;
                         continue 2;
                     }
                     $j++;
                 }
             }
-            if (($type === T_CLASS || $type === T_INTERFACE || $type === T_TRAIT) && $depth === 0) {
-                // 跳过 bracketed 命名空间内的类体（depth>0）——仅处理顶层类
+            if (($type === T_CLASS || $type === T_INTERFACE || $type === T_TRAIT)
+                && $depth === $topDepth
+                && !self::isNonDeclClassToken($toks, $i)) {
                 $j = $i + 1;
-                $name = null;
-                while ($j < $n) {
-                    $tt = $toks[$j];
-                    if (is_array($tt) && $tt[0] === T_STRING) { $name = $tt[1]; break; }
-                    if ((self::isChar($tt, '{') || self::isChar($tt, ';'))) { break; }
+                while ($j < $n && $toks[$j][0] !== null && in_array($toks[$j][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
                     $j++;
                 }
+                $name = ($j < $n && $toks[$j][0] === T_STRING) ? $toks[$j][1] : null;
                 if ($name !== null && isset($realMap[$name])) {
                     $k = $j;
                     $bodyOpen = null;
                     while ($k < $n) {
-                        $tt = $toks[$k];
-                        if (self::isChar($tt, '{')) { $bodyOpen = $k; break; }
-                        if (self::isChar($tt, ';')) { $bodyOpen = null; break; }
+                        if (self::isChar($toks[$k], '{')) { $bodyOpen = $k; break; }
+                        if (self::isChar($toks[$k], ';')) { $bodyOpen = null; break; }
                         $k++;
                     }
                     if ($bodyOpen !== null) {
                         $bd = 1;
                         $bodyClose = null;
                         for ($m2 = $bodyOpen + 1; $m2 < $n; $m2++) {
-                            $tt2 = $toks[$m2];
-                            $ttype2 = is_array($tt2) ? $tt2[0] : null;
-                            $isOpen2 = self::isChar($tt2, '{')
-                                || $ttype2 === T_CURLY_OPEN
-                                || (defined('T_DOLLAR_OPEN_CURLY_BRACES') && $ttype2 === T_DOLLAR_OPEN_CURLY_BRACES);
-                            if ($isOpen2) { $bd++; }
-                            elseif (self::isChar($tt2, '}')) { $bd--; if ($bd === 0) { $bodyClose = $m2; break; } }
+                            if (self::isBraceOpen($toks[$m2])) { $bd++; }
+                            elseif (self::isChar($toks[$m2], '}')) { $bd--; if ($bd === 0) { $bodyClose = $m2; break; } }
                         }
                         if ($bodyClose !== null) {
+                            // 回溯包含 final / abstract / readonly 类修饰符（abstract 类含抽象方法时不可丢）
+                            $hsIdx = $i;
+                            for ($b = $i - 1; $b >= 0; $b--) {
+                                $tb = $toks[$b];
+                                $tbt = $tb[0];
+                                if ($tbt !== null && in_array($tbt, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                                    continue;
+                                }
+                                if (in_array($tbt, [T_FINAL, T_ABSTRACT, T_READONLY], true)) {
+                                    $hsIdx = $b;
+                                    continue;
+                                }
+                                break;
+                            }
                             $classes[] = [
                                 'short' => $name,
                                 'fqn'   => $realMap[$name],
-                                // 关键：substr 需要【字符偏移】，故存 tokenizeOffsets 的起始偏移（$toks[x][2]），而非 token 下标 $i/$bodyOpen/$bodyClose
-                                'headStart' => $toks[$i][2],
+                                'headStart' => $toks[$hsIdx][2],
                                 'bodyOpen'  => $toks[$bodyOpen][2],
                                 'bodyClose' => $toks[$bodyClose][2],
                                 'ns'    => $curNs,
                             ];
-                            $i = $bodyClose + 1;
+                            $i = $bodyClose;
                             continue;
                         }
                     }
                 }
             }
-            if (is_string($text) && ($text === '{' || $text === '}')) {
-                $depth += ($text === '{') ? 1 : -1;
+            if (self::isBraceOpen($tt)) {
+                $depth++;
+            } elseif (self::isChar($tt, '}')) {
+                $depth = max(0, $depth - 1);
+                if ($nsStack !== [] && $nsStack[count($nsStack) - 1][0] === $depth) {
+                    $fr = array_pop($nsStack);
+                    $curNs = $fr[1];
+                    $topDepth = $fr[2];
+                }
             }
-            $i++;
         }
 
         if ($classes === []) {
@@ -661,9 +802,17 @@ PHP;
                         // （如 `): /* x */ void`），直接对含注释文本做正则会漏判。
                         $sig = preg_replace('#/\*.*?\*/|//[^\n]*#s', ' ', $buf);
                         $isVoid = (bool) preg_match('/:\s*void\b/i', (string) $sig);
+                        $isMethodRefRet = (bool) preg_match('/function\s*&/i', (string) $sig);
                         $ret = $isVoid ? '' : 'return ';
-                        // $buf 已包含签名末尾的 `{`，故 delegate 只需返回体 + 收尾 `}`，
-                        // 否则会出现双花括号 `{{`。
+                        // 引用返回桩不能直接 return 另一个函数调用（丢引用并触发 Notice），
+                        // 改为先 &$tmp = 绑定再 return $tmp 变量。
+                        $mkCall = static function (string $argsExp) use ($uid, $fqn, $mName, $thisArg, $isMethodRefRet, $ret): string {
+                            $call = "\\__awa_vmmethod_{$uid}('{$fqn}', '{$mName}', {$argsExp}, {$thisArg}, static::class)";
+                            if ($isMethodRefRet) {
+                                return '$__vr = &' . $call . '; return $__vr;';
+                            }
+                            return $ret . $call . ';';
+                        };
                         // by-ref 形参（`array &$arr`）：func_get_args() 返回的是【副本】，
                         // 直接传给委托层会导致"函数内改了、调用方没变"。故改用引用数组：
                         // 先取全部实参，再把声明位替换为对应形参变量的【引用】——委托层写回
@@ -676,7 +825,7 @@ PHP;
                             foreach ($refParams as $rpIdx => $rpVar) {
                                 $pre .= ' $__va[' . $rpIdx . '] = &' . $rpVar . ';';
                             }
-                            $delegate = "\n        " . trim($pre) . "\n        {$ret}\\__awa_vmmethod_{$uid}('{$fqn}', '{$mName}', \$__va, {$thisArg});\n    }";
+                            $delegate = "\n        " . trim($pre) . "\n        " . $mkCall('$__va') . "\n    }";
                             $result .= $buf . $delegate;
                             $pending = '';
                             $inMethodSig = false;
@@ -684,7 +833,7 @@ PHP;
                             $i = $bodyClose + 1;
                             continue;
                         }
-                        $delegate = "\n        {$ret}\\__awa_vmmethod_{$uid}('{$fqn}', '{$mName}', {$argsExp}, {$thisArg});\n    }";
+                        $delegate = "\n        " . $mkCall($argsExp) . "\n    }";
                         $result .= $buf . $delegate;
                         // 跳过方法体：$i 移到匹配 } 之后，由循环继续逐 token 累积到 pending。
                         // （不能在此用 substr 把"剩余全部"塞进 pending —— 循环随后会再次累积

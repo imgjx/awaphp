@@ -68,6 +68,7 @@ foreach ([
     'src/Vm/Op.php',
     'src/Vm/Compiler.php',
     'src/Vm/RuntimeGenerator.php',
+    'src/Vm/FunctionStubber.php',
     'src/Vm/IncludeResolver.php',
     'src/Vm/ModuleLinker.php',
     'src/Vm/VmBytecodeJunk.php',
@@ -330,6 +331,9 @@ function obf_parse_args(array $argv): array
             }
         } elseif (str_starts_with($a, '-') && isset($map[$a])) {
             $out[$map[$a]] = $argv[++$i] ?? true;
+        } elseif (preg_match('/^-[ioc]=(.*)$/s', $a, $mm)) {
+            // 兼容 -c=/path / -i=/path / -o=/path 等短选项带等号写法
+            $out[$map[substr($a, 0, 2)]] = $mm[1];
         }
     }
     // 白名单标量旗标（--whitelist-dirs=a,b）归并进 whitelist 数组的对应子键

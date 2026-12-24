@@ -392,9 +392,31 @@ trait VmExprTrait
             $c->skipWs();
             $p = $c->peek();
             if (is_array($p) && $p[0] === T_STRING) {
-                // $var->prop 静态属性名
+                // $var->prop 静态属性名（可再带一级下标：$var->prop[key] / $var->prop[]）
                 $c->next();
                 $span[] = $p;
+                $c->skipWs();
+                $pk = $c->peek();
+                if (is_string($pk) && $pk === '[') {
+                    $span[] = $c->next();
+                    $bd = 1;
+                    while (!$c->eof()) {
+                        $tk = $c->peek();
+                        if (is_string($tk)) {
+                            if ($tk === '[') { $bd++; }
+                            elseif ($tk === ']') {
+                                $bd--;
+                                if ($bd === 0) { break; }
+                            }
+                        }
+                        $span[] = $c->next();
+                    }
+                    if ($bd !== 0 || $c->eof()) {
+                        $c->seek($save);
+                        return null;
+                    }
+                    $span[] = $c->next(); // 消费配对 ']'
+                }
             } elseif (is_array($p) && $p[0] === T_VARIABLE) {
                 // $var->$var 动态属性：左值形态（运行期按变量值取属性名）
                 $c->next();
@@ -504,7 +526,8 @@ trait VmExprTrait
             // （按位与 $x = $y & $z 的 & 前有 $y，不会进入本分支）。
             $c->skipWs();
             $amp = $c->peek();
-            if ($amp !== null && $this->isAmpFollowedByVar($amp)) {
+            if ($amp !== null
+                && ($this->isAmpFollowedByVar($amp) || $this->isAmpNotFollowedByVar($amp) || $amp === '&')) {
                 $t0 = $target[0] ?? null;
                 if (!(is_array($t0) && $t0[0] === T_VARIABLE && count($target) === 1)
                     || $t0[1] === '$GLOBALS') {
@@ -519,10 +542,17 @@ trait VmExprTrait
             }
             $this->compileLVResolve($target, $code);
             $this->parseTernary($c, $code);
+            // 表达式赋值结果经临时槽保留：DUP 在栈顶复制会把下标/容器副本一起
+            // 顶错位（曾致 ($arr['k']=9) 变成写键 "9"）。统一先存入临时槽，再压回
+            // 给存储指令消费，存储完成后重新压栈一份作为表达式结果。
+            $tmp = '$__ea_' . ($this->tempSeq++);
+            $code[] = [VmOp::POP_V, $tmp];
+            $code[] = [VmOp::PUSH_V, $tmp];
+            $this->compileLVStore($target, $code);
+            $code[] = [VmOp::PUSH_V, $tmp];
+            return true;
         }
-        // 表达式语义：赋值结果（右值/复合计算结果）在栈上多留一份供上层消费。
-        // DUP 位于存储指令之前，对 POP_V/PROPSET/INDEX_SET/ARRAY_PUSH/GLOBALS_SET
-        // 五种存储形态均恰好留下一个值。
+        // 简单变量/静态属性的复合赋值：DUP 在存储前复制结果槽值。
         $code[] = [VmOp::DUP];
         $this->compileLVStore($target, $code);
         return true;
@@ -669,6 +699,22 @@ trait VmExprTrait
             return;
         }
         $t = $target[0] ?? null;
+        if (is_array($t) && $t[0] === T_VARIABLE && count($target) >= 5
+            && $this->tokType($target[1]) === T_OBJECT_OPERATOR
+            && is_array($target[2]) && $target[2][0] === T_STRING
+            && $target[3] === '[' && end($target) === ']') {
+            // $var->prop[key]：读属性容器并压键；对象引用存入确定性的帧内临时槽供 store 写回
+            $objTmp = '$__lvo_' . substr(md5(serialize($target)), 0, 12);
+            $this->compileExpr([$t], $code);
+            $code[] = [VmOp::POP_V, $objTmp];
+            $code[] = [VmOp::PUSH_V, $objTmp];
+            $code[] = [VmOp::PROPGET, $target[2][1]];
+            $key = array_slice($target, 4, -1);
+            if ($key !== []) {
+                $this->compileExpr($key, $code);
+            }
+            return;
+        }
         if (is_array($t) && $t[0] === T_VARIABLE && count($target) >= 3 && $this->tokType($target[1]) === T_OBJECT_OPERATOR) {
             $prop = $target[2];
             if (is_array($prop) && $prop[0] === T_VARIABLE) {
@@ -729,6 +775,22 @@ trait VmExprTrait
                 throw new VmUnsupported('VM 暂不支持 $GLOBALS 整表赋值（已回退）');
             }
             $code[] = [VmOp::POP_V, $this->varName($t[1])];
+            return;
+        }
+        if (is_array($t) && $t[0] === T_VARIABLE && count($target) >= 5
+            && $this->tokType($target[1]) === T_OBJECT_OPERATOR
+            && is_array($target[2]) && $target[2][0] === T_STRING
+            && $target[3] === '[' && end($target) === ']') {
+            // $var->prop[key] = val：栈 [propArr, key, val] → INDEX_SET/ARRAY_PUSH 得新容器，
+            // 再经 [obj, newVal] 调 PROPSET 写回对象属性。
+            $objTmp = '$__lvo_' . substr(md5(serialize($target)), 0, 12);
+            $valTmp = '$__lvv_' . substr(md5(serialize($target)), 0, 12);
+            $key = array_slice($target, 4, -1);
+            $code[] = [$key === [] ? VmOp::ARRAY_PUSH : VmOp::INDEX_SET];
+            $code[] = [VmOp::POP_V, $valTmp];
+            $code[] = [VmOp::PUSH_V, $objTmp];
+            $code[] = [VmOp::PUSH_V, $valTmp];
+            $code[] = [VmOp::PROPSET, $target[2][1]];
             return;
         }
         if (is_array($t) && $t[0] === T_VARIABLE && $this->tokType($target[1]) === T_OBJECT_OPERATOR
@@ -811,20 +873,42 @@ trait VmExprTrait
     {
         $c->skipWs();
         $first = $c->peek();
-        if (is_array($first) && $first[0] === T_STRING) {
-            // 引用返回函数调用：$dst = &g(args) —— 发射 CALL_RR
-            // （调用时向被调帧预置桥接槽，返回后把桥接槽引用绑到 dst）。
-            // 仅限编译期已登记 funcRef 的引用返回函数；否则回退不支持。
-            $c->next();
-            $fname = $first[1];
+        // 引用返回函数调用（含 \Ns\g() 前导反斜杠与多段限定名）：
+        // 首 token 可能是 T_STRING、T_NS_SEPARATOR（数组或裸字符 '\'）。
+        $isNameStart = (is_array($first) && ($first[0] === T_STRING || $first[0] === T_NS_SEPARATOR))
+            || $first === '\\';
+        if ($isNameStart) {
+            $rawName = '';
+            while (!$c->eof()) {
+                $tk = $c->peek();
+                if (is_array($tk) && $tk[0] === T_STRING) {
+                    $rawName .= $tk[1]; $c->next(); $c->skipWs(); continue;
+                }
+                if ((is_array($tk) && $tk[0] === T_NS_SEPARATOR) || $tk === '\\') {
+                    $rawName .= '\\'; $c->next(); $c->skipWs(); continue;
+                }
+                if (is_array($tk) && $tk[0] === T_NAMESPACE && $rawName === '') {
+                    $rawName .= 'namespace\\'; $c->next(); $c->skipWs(); continue;
+                }
+                break;
+            }
             $c->skipWs();
-            if (!$c->is('(') || !isset($this->funcRef[$fname])) {
+            if ($rawName === '' || !$c->is('(')) {
                 throw new VmUnsupported('VM 引用赋值目标必须是简单变量或引用返回函数调用（已回退）');
+            }
+            $rrTarget = $this->resolveFunctionCall($rawName);
+            $rrKey = $rrTarget['name'];
+            // 本编译单元的本地 VM 函数可在编译期精确判定是否 function &；
+            // 跨文件函数（kind=native，经 FunctionStubber 真实桩暴露）交由运行期
+            // call_user_func_array 引用调用分发（非引用函数会自动产生原生 Notice）。
+            if (($rrTarget['kind'] ?? '') === 'vm'
+                && !isset($this->funcRef[$rrKey]) && !isset($this->funcRef[$rawName])) {
+                throw new VmUnsupported('VM 引用赋值目标函数非 function &（已回退）');
             }
             // compileArgs 自身 expect('(') 开头、expect(')') 收尾（自消费双括号），
             // 此处勿再 next()/expect(')')——曾因双重消费 '(' 抛「期望 (」回退。
             $argc = $this->compileArgs($c, $code);
-            $code[] = [VmOp::CALL_RR, $fname, $dst, $argc];
+            $code[] = [VmOp::CALL_RR, $rrKey, $dst, $argc];
             return;
         }
         if (!(is_array($first) && $first[0] === T_VARIABLE)) {
@@ -864,10 +948,14 @@ trait VmExprTrait
                 $c->next();
                 // 方法调用形态 $o->m(...)：引用返回方法调用 $r = &$o->m()。
                 // 若不当属性段静默编译成 MAKE_REF_PROP，语义完全错误（不调用
-                // 方法、改绑属性）——必须拒绝。语句级 eval 回退对 VM 类亦致命
-                // （运行期是 stdClass，无真实方法），故标 fileFallback 整文件回退。
+                // 方法、改绑属性）——必须拒绝。普通 VM 的 stdClass 无真实方法，
+                // 标 fileFallback 整文件回退；CPV 模式对象为真实 PHP 桩（桥接与桩
+                // 均已支持 function & 引用返回），仅本条语句走局部 EVAL_STMT 即可精确写穿。
                 $c->skipWs();
                 if ($c->is('(')) {
+                    if ($this->preservedRealSymbols) {
+                        throw new VmUnsupported('VM CPV 引用返回方法调用 $r = &$o->m()（局部语句级回退）');
+                    }
                     throw VmUnsupported::fileLevel('VM 引用赋值暂不支持引用返回方法调用 $r = &$o->m()（已回退）');
                 }
                 $next = '$__rf' . ($this->tempSeq++);
@@ -902,7 +990,8 @@ trait VmExprTrait
             // （引用赋值 =&、yield、clone、复合左值下标 $a['k']['j'] = v 等）。
             // 既往是静默丢弃残余——会编译出与 PHP 语义不符的代码；现改为抛
             // VmUnsupported 让整条语句走 EVAL_STMT 原生语义回退，保证正确性。
-            throw new VmUnsupported('VM 表达式存在无法消费的残余 token（已回退）');
+            $restTxt = $this->detokenize(array_slice($tokens, $c->pos()));
+            throw new VmUnsupported('VM 表达式存在无法消费的残余 token（已回退）：' . substr(trim($restTxt), 0, 300));
         }
     }
 
@@ -1465,7 +1554,7 @@ trait VmExprTrait
         // 记录主表达式是否恰为 $this（单 token，无其他左值后缀）——方法调用点据此
         // 取 curClass::m 签名（命名实参 / 引用参数 / 解包校验）
         $c->skipWs();
-        $recvIsThis = $c->is(T_VARIABLE) && (($c->peek()[1] ?? '') === 'this');
+        $recvIsThis = $c->is(T_VARIABLE) && (($c->peek()[1] ?? '') === '$this');
         $this->parsePrimary($c, $code);
         while (!$c->eof()) {
             if ($c->is(T_OBJECT_OPERATOR) || $c->is(T_NULLSAFE_OBJECT_OPERATOR)) {
@@ -1493,7 +1582,7 @@ trait VmExprTrait
                         $code[] = [VmOp::MECALL_FCC_VAR];
                         continue;
                     }
-                    $argc = $this->compileArgs($c, $code);
+                    $argc = $this->compileArgs($c, $code, [], '', true);
                     $this->emitPushVar($mv, $code);
                     $code[] = [$nullsafe ? VmOp::NULLSAFE_MECALL : VmOp::MECALL, $argc];
                     continue;
@@ -1512,7 +1601,7 @@ trait VmExprTrait
                     }
                     // $this->m()：类编译期已知，传 'C::m' 启用签名驱动的实参编译
                     $callee = ($recvIsThis && $this->curClass !== '') ? $this->curClass . '::' . $name : '';
-                    $argc = $this->compileArgs($c, $code, [], $callee);
+                    $argc = $this->compileArgs($c, $code, [], $callee, true);
                     $code[] = [VmOp::PUSH_C, $name]; // 方法名（MECALL 期望：对象, 参数..., 方法名）
                     $code[] = [$nullsafe ? VmOp::NULLSAFE_MECALL : VmOp::MECALL, $argc];
                 } else {
@@ -1583,7 +1672,10 @@ trait VmExprTrait
                 // 表达式结果直接调用：make(3)() / ($f)() / $arr['f']() / foo()()。
                 // 栈上已是【被调值】（闭包 / 可调用数组 / 函数名字符串），实参依次压在其上，
                 // CALL_VAR 先弹实参再弹被调值，与「变量函数调用 $f(...)」同一套分发。
-                $argc = $this->compileArgs($c, $code);
+                // 方法调用标记兼用于动态可调用体：闭包引用形参的左值实参（如 remap 里的
+                // $re($program['main'])）同样必须发 MAKE_REF_* + PUSH_REF 引用句柄，
+                // 运行期 CALL_VAR 会按 $___CLSPECS___ 的精确参数规格决定绑定或解引用。
+                $argc = $this->compileArgs($c, $code, [], '', true);
                 $code[] = [VmOp::CALL_VAR, $argc];
             } elseif ($c->is(T_INC)) {
                 $c->next();
@@ -1632,9 +1724,10 @@ trait VmExprTrait
      *
      * @param array<int,array<int,mixed>> $code
      * @param array<int,int> $refPos
-     * @param string $callee 被调函数名（历史参数，保留不用）
+     * @param string $callee 被调函数名（用于查 sigCache 引用位/命名实参）
+     * @param bool $methodCall 是否为实例/静态方法调用（签名缺失时启用左值引用实参兜底）
      */
-    private function compileArgs(Cursor $c, array &$code, array $refPos = [], string $callee = ''): int
+    private function compileArgs(Cursor $c, array &$code, array $refPos = [], string $callee = '', bool $methodCall = false): int
     {
         $c->expect('(');
         if ($c->is(')')) {
@@ -1689,18 +1782,40 @@ trait VmExprTrait
             // 实参是属性/下标左值（$o->p / $a['k']）时栈式传值只能给出一个副本，
             // 被调方的写回会静默丢失（`f($a[0])` 传值后 $a 不变，且无任何警告）。
             // 这类语句整条回退 EVAL_STMT，由原生 eval 保真引用语义。
+            $sigKnown = $callee !== '' && isset($this->sigCache[$callee]['refs']);
             $isRefPos = in_array($argc, $refPos, true)
-                || ($callee !== '' && isset($this->sigCache[$callee]['refs'][$argc]));
+                || ($sigKnown && isset($this->sigCache[$callee]['refs'][$argc]));
             if ($isRefPos && !$this->argIsPlainVar($a)) {
-                // 被调方是本程序内的 VM 函数时，语句级 eval 回退会调用到"只在 VM 里
-                // 存在"的函数 → eval 内 "Call to undefined function" 直接 fatal。
-                // 这类语句只能整文件回退（保留其余混淆层，输出保真）。
+                // 属性/下标左值（$o->p、$a['k']、$a[$k1][$k2] 等）：经现有 MAKE_REF_PROP /
+                // MAKE_REF_EL 指令把目标左值绑定到临时帧槽引用，再 PUSH_REF 该槽即可
+                // 让 __bindNative / __bindArgs 绑定真实引用，无需回退 EVAL_STMT。
+                if ($this->tryCompileLvalueRefArg($a, $code)) {
+                    $argc++;
+                    continue;
+                }
+                // 被调方是本程序内的嵌套/条件 VM 函数（无原生桩）时，语句级 eval 回退
+                // 会调用到"只在 VM 里存在"的函数 → eval 内 undefined function 致命。
                 if ($callee !== '' && isset($this->funcNames[$callee])) {
                     throw VmUnsupported::fileLevel(
                         'VM：VM 函数 ' . $callee . ' 的引用参数位是复杂左值（整文件回退）'
                     );
                 }
                 throw new VmUnsupported('VM：引用参数位必须是简单变量（属性/下标左值已回退 EVAL_STMT）');
+            }
+            // 未知方法签名的引用实参兜底：CPV 跨 trait（allowExternalTraits 保留原生 use
+            // 而未把 trait 方法签名并入 sigCache[$owner.'::'.$m]）或跨文件继承的方法调用，
+            // 编译期查不到引用位，若对 $this->prop / $this->arr[$k] 发普通 PROPGET/INDEX_GET，
+            // 真实方法的 by-ref 写回只会落到 ReflectionMethod::invokeArgs 的临时缓冲而静默丢失
+            // （典型：自举时 VmCompiler::compileTopStatement 调 trait 内的
+            // $this->compileStatement($stmt, $this->main)，main 恒为空）。
+            // 这里把非追加型左值编译为 MAKE_REF_* + PUSH_REF 引用句柄：
+            //   - VM 方法由 BINDARGS 按 classParams ref 位绑定或解引用；
+            //   - 真实 PHP 方法由 FIXREF 绑回帧槽引用，非引用形参仍按值读取。
+            // 不对 `$a[]` 追加形态做投机绑定，避免非引用参数场景给容器塞入多余 null 元素。
+            if ($methodCall && !$sigKnown && !$isRefPos
+                && $this->tryCompileLvalueRefArg($a, $code, true)) {
+                $argc++;
+                continue;
             }
             if (!$this->tryCompileSimpleRefArg($a, $code)) {
                 $this->parseExpr($a, $code);
@@ -1814,6 +1929,87 @@ trait VmExprTrait
             return true;
         }
         return false;
+    }
+
+    /**
+     * 把属性/下标引用实参（如 $this->total、$obj->p['k']、$a[$k1][$k2]）编译为
+     * 「目标左值绑定到临时帧槽引用 + PUSH_REF 该槽」的字节码。
+     *
+     * 原理：MAKE_REF_PROP / MAKE_REF_EL 在 PHP 运行期执行 `$vars[$tmp] = &$obj->p`
+     * （或 `&$vars[$base][$key]`），因此临时槽本身就是指向目标存储的 PHP 引用；
+     * 随后 PUSH_REF 压入 ['__vmref__', $tmp, ...] 句柄，__bindNative 执行
+     * `$args[$i] = &$cv[$tmp]` 时沿引用链绑定到原左值，修改直接写穿目标。
+     * 形状不支持时保持 $code 不变并返回 false（调用方回退语句级 EVAL_STMT）。
+     */
+    private function tryCompileLvalueRefArg(array $tokens, array &$code, bool $noAppend = false): bool
+    {
+        $sig = [];
+        foreach ($tokens as $t) {
+            if (is_array($t) && in_array($t[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                continue;
+            }
+            $sig[] = $t;
+        }
+        $n = count($sig);
+        if ($n < 3 || !is_array($sig[0]) || $sig[0][0] !== T_VARIABLE || $sig[0][1] === '$GLOBALS') {
+            return false;
+        }
+        // 先纯 token 验证左值链形状（不改动 $code）
+        $steps = [];
+        $k = 1;
+        while ($k < $n) {
+            $tk = $sig[$k];
+            if (is_array($tk) && $tk[0] === T_OBJECT_OPERATOR) {
+                $p = $sig[$k + 1] ?? null;
+                if (!is_array($p) || $p[0] !== T_STRING) {
+                    return false;
+                }
+                $steps[] = ['prop', $p[1]];
+                $k += 2;
+                continue;
+            }
+            if ($tk === '[') {
+                $bd = 1;
+                $j = $k + 1;
+                for (; $j < $n; $j++) {
+                    if ($sig[$j] === '[') { $bd++; }
+                    elseif ($sig[$j] === ']') {
+                        $bd--;
+                        if ($bd === 0) { break; }
+                    }
+                }
+                if ($bd !== 0 || $j >= $n) {
+                    return false;
+                }
+                $inner = array_slice($sig, $k + 1, $j - $k - 1);
+                if ($noAppend && $inner === []) {
+                    return false;
+                }
+                $steps[] = $inner === [] ? ['append'] : ['key', $inner];
+                $k = $j + 1;
+                continue;
+            }
+            return false;
+        }
+        if ($steps === []) {
+            return false;
+        }
+        $curSlot = $this->varName($sig[0][1]);
+        foreach ($steps as $st) {
+            $tmp = "\x01tref" . ($this->tempSeq++);
+            if ($st[0] === 'prop') {
+                $code[] = [VmOp::PUSH_V, $curSlot];
+                $code[] = [VmOp::MAKE_REF_PROP, $tmp, $st[1]];
+            } elseif ($st[0] === 'key') {
+                $this->compileExpr($st[1], $code);
+                $code[] = [VmOp::MAKE_REF_EL, $tmp, $curSlot];
+            } else {
+                $code[] = [VmOp::MAKE_REF_APPEND, $tmp, $curSlot];
+            }
+            $curSlot = $tmp;
+        }
+        $code[] = [VmOp::PUSH_REF, $curSlot];
+        return true;
     }
 
     /**
@@ -1947,9 +2143,18 @@ trait VmExprTrait
                             if ($ai > 0) { $code[] = [VmOp::BOOL_AND]; }
                             continue;
                         }
-                        [$name, $keys] = $this->parseIssetTarget($this->trimWs($arg));
-                        foreach ($keys as $k) { $this->compileExpr($k, $code); }
-                        $code[] = [VmOp::ISSET_, $name, count($keys)];
+                        try {
+                            [$name, $keys] = $this->parseIssetTarget($this->trimWs($arg));
+                            foreach ($keys as $k) { $this->compileExpr($k, $code); }
+                            $code[] = [VmOp::ISSET_, $name, count($keys)];
+                        } catch (VmUnsupported $ex) {
+                            // 非简单变量路径（如 isset(self::OPS[$k]) / isset(self::$map[$k]) /
+                            // isset($obj->p->q)）：VM 的 INDEX_GET/PROPGET/SPROP 本身对缺失键、
+                            // 缺失属性返回 null 且不告警，求值后判 !== null 与原生 isset 一致。
+                            $this->compileExpr($arg, $code);
+                            $code[] = [VmOp::PUSH_NULL];
+                            $code[] = [VmOp::NIDENT];
+                        }
                         if ($ai > 0) { $code[] = [VmOp::BOOL_AND]; }
                     }
                     return;
@@ -1981,6 +2186,13 @@ trait VmExprTrait
                         return;
                     }
                     throw new VmUnsupported('VM 不支持的词法：T_STATIC');
+                case T_NAMESPACE:
+                    // namespace\fn(...)：当前命名空间相对函数调用
+                    if ($this->matchNamedFunctionCall($c, $relFnName)) {
+                        $this->compileResolvedCall($relFnName, $c, $code);
+                        return;
+                    }
+                    throw new VmUnsupported('VM 不支持的词法：T_NAMESPACE');
                 case T_NS_SEPARATOR:
                     // 以 `\` 起头的完全限定名：`\Foo\Bar::m()` / `\json(...)` / `\PHP_EOL`。
                     // PHP 8 会把这类名字合并成单个 T_NAME_FULLY_QUALIFIED；编译器入口的
@@ -1989,6 +2201,15 @@ trait VmExprTrait
                     // 会让整文件回退。
                     if ($this->peekDoubleColonAfterName($c)) {
                         $this->parseStaticMember($c, $code);
+                        return;
+                    }
+                    if ($this->matchNamedFunctionCall($c, $absFnName)) {
+                        if ($absFnName === '\_PHPRUN') {
+                            $argc = $this->compileArgs($c, $code);
+                            $code[] = [VmOp::PHPRUN, $argc];
+                            return;
+                        }
+                        $this->compileResolvedCall($absFnName, $c, $code);
                         return;
                     }
                     $fqn = '';
@@ -2037,54 +2258,14 @@ trait VmExprTrait
                         $this->parseStaticMember($c, $code);
                         return;
                     }
-                    // 函数调用？看下一个【有效】token 是 '('
-                    // 注意必须跳空白/注释：`json ( ... )` 这种写法（或壳间注入的注释把
-                    // 名字与括号隔开）用原始下标 peek2() 会看到 T_WHITESPACE，
-                    // 于是把内置函数误判成"不支持的标识符"、整文件回退。
-                    $nx = $c->peekSigAt(1);
-                    if ($nx === '(') {
-                        $name = $t[1];
-                        $c->next();
-                        // _PHPRUN($code) 指令模块：间接执行 eval。
-                        // 仅当源码真正出现 _PHPRUN 时才会发射 PHPRUN 操作码（选择性发射）。
-                        if ($name === '_PHPRUN') {
+                    // 命名函数调用：支持短名、限定名 Foo\bar() 与前向引用（名字可后于 '(' 被跳空白消费）
+                    if ($this->matchNamedFunctionCall($c, $rawFnName)) {
+                        if ($rawFnName === '_PHPRUN') {
                             $argc = $this->compileArgs($c, $code);
                             $code[] = [VmOp::PHPRUN, $argc];
                             return;
                         }
-                        // 第三参 callee=函数名：命中 sigCache 时启用命名实参重排 /
-                        // 引用参数 PUSH_REF / 解包实参校验（预扫描见 prescanSignature）
-                        $argc = $this->compileArgs($c, $code, self::NATIVE_REF_POS[strtolower($name)] ?? [], $name);
-                        // 类作用域内的两个反射内建：get_called_class() → LSB_CLASS
-                        // （VM called-class 栈顶，延迟静态绑定依据）；
-                        // get_class() 无实参 → LOAD_THIS + 原生调用（运行期 $__callFn
-                        // 特判把 VM 对象还原为真实类名，不暴露 stdClass）。
-                        if ($argc === 0 && $this->curClass !== '') {
-                            if ($name === 'get_called_class') {
-                                $code[] = [VmOp::LSB_CLASS];
-                                return;
-                            }
-                            if ($name === 'get_class') {
-                                $code[] = [VmOp::LOAD_THIS];
-                                $code[] = [VmOp::CALL_NATIVE, $this->natIdx('get_class'), 1, 0];
-                                return;
-                            }
-                        }
-                        // 用户函数（预扫描全集）→ CALL（VM 函数表，支持前向引用）；
-                        // 其余视为原生函数 → CALL_NATIVE（natTbl 间接，静态不暴露函数名）
-                        if (isset($this->funcNames[$name])) {
-                            $code[] = [VmOp::CALL, $name, $argc];
-                        } else {
-                            // refMask：by-ref 参数位图（仅覆盖实际存在的参数位）
-                            $refPos = self::NATIVE_REF_POS[strtolower($name)] ?? [];
-                            $refMask = 0;
-                            foreach ($refPos as $rp) {
-                                if ($rp < $argc) {
-                                    $refMask |= 1 << $rp;
-                                }
-                            }
-                            $code[] = [VmOp::CALL_NATIVE, $this->natIdx($name), $argc, $refMask];
-                        }
+                        $this->compileResolvedCall($rawFnName, $c, $code);
                         return;
                     }
                     // 已定义常量（如 PHP_VERSION / M_PI）：编译期求值
@@ -2103,10 +2284,19 @@ trait VmExprTrait
                         $code[] = [VmOp::PUSH_C, $val];
                         return;
                     }
-                    // 本文件 const 语句声明的用户常量：运行期求值（PHP 常量本就是运行期实体）
-                    if (isset($this->constNames[$t[1]])) {
+                    // use const 导入的别名：映射到目标常量 FQN（支持跨文件常量）
+                    if (isset($this->constUseMap[strtolower($t[1])])) {
                         $c->next();
-                        $code[] = [VmOp::CONST_FETCH, $t[1]];
+                        $code[] = [VmOp::CONST_FETCH, $this->constUseMap[strtolower($t[1])]];
+                        return;
+                    }
+                    // 本文件 const 语句声明的用户常量：运行期求值（按命名空间 FQN 寻址）
+                    if (isset($this->constNames[$t[1]])) {
+                        $ck = is_string($this->constNames[$t[1]])
+                            ? $this->constNames[$t[1]]
+                            : ($this->curNs !== '' ? $this->curNs . '\\' . $t[1] : $t[1]);
+                        $c->next();
+                        $code[] = [VmOp::CONST_FETCH, $ck];
                         return;
                     }
                     throw new VmUnsupported('VM 不支持的标识符：' . $t[1]);
@@ -2142,10 +2332,10 @@ trait VmExprTrait
                         }
                         return;
                     }
-                    // 变量函数调用 $f(...)
+                    // 变量函数调用 $f(...)（含局部变量里的 Closure：$re($program['main'])）
                     if ($c->is('(')) {
-                        $this->emitPushVar($name, $code); // 变量里存的是函数名
-                        $argc = $this->compileArgs($c, $code);
+                        $this->emitPushVar($name, $code); // 变量里存的是函数名或闭包
+                        $argc = $this->compileArgs($c, $code, [], '', true);
                         $code[] = [VmOp::CALL_VAR, $argc];
                         return;
                     }
@@ -2207,11 +2397,16 @@ trait VmExprTrait
                     return;
                 case T_DIR:
                 case T_FILE:
-                    // __DIR__ / __FILE__：编译期折值为【原始源码文件】的目录/路径。
-                    // 产物是单文件，运行期自身的 __FILE__ 与源文件无关，保留构建期
-                    // 取值才是对源语义的忠实保真（include 相对定位也依赖它）。
+                    // __DIR__ / __FILE__：主编译段按产物运行时真实位置取值（经 CONST_FETCH
+                    // 魔术名由运行期 handler 解析），避免目录模式产物硬编码源码绝对路径、
+                    // 回头 include 未混淆源码或移动目录后路径失效；内嵌子模块子编译器
+                    // 未开启 runtimeMagicPaths，仍按原模块路径折值。
                     $c->next();
-                    $code[] = [VmOp::PUSH_C, $t[0] === T_DIR ? $this->srcDir : $this->srcFile];
+                    if ($this->runtimeMagicPaths) {
+                        $code[] = [VmOp::CONST_FETCH, $t[0] === T_DIR ? '__awa_rt_dir_magic__' : '__awa_rt_file_magic__'];
+                    } else {
+                        $code[] = [VmOp::PUSH_C, $t[0] === T_DIR ? $this->srcDir : $this->srcFile];
+                    }
                     return;
                 case T_NS_C:
                     // __NAMESPACE__：编译期折值为当前命名空间（全局命名空间为空串）。
@@ -2301,6 +2496,13 @@ trait VmExprTrait
             }
             // static:: → LSB 标记（运行期按 called class 解析；栈空回退编译期类名）
             $cls = VmOp::LSB_MARK . $this->curClass;
+        } elseif ($this->inTraitMember && $low === 'self') {
+            // trait 内 self:: 指向使用方类（不是 trait 自身），延迟到运行期按声明类解析。
+            $cls = "\x00tself:" . $this->curClass;
+            $fwdCls = $cls;
+        } elseif ($this->inTraitMember && $low === 'parent') {
+            $cls = "\x00tpar:" . $this->curClass;
+            $fwdCls = $cls;
         } elseif ($low === 'self' || $low === 'parent') {
             if ($this->curClass === '') {
                 throw new VmUnsupported('VM 无法解析 self:: / parent::（不在类上下文中，已回退）');
@@ -2311,10 +2513,19 @@ trait VmExprTrait
                     throw new VmUnsupported('VM 无法解析 parent::（未记录父类名，已回退）');
                 }
                 $cls = $parent;
+                // CPV 下外部父类不在本编译单元的 classes 表中，真实类桩按 FQCN 查找
+                $fwdCls = "\x00fwd:" . ($this->preservedRealSymbols
+                    ? ($this->preservedClassMap[$parent] ?? $parent)
+                    : $cls);
             } else {
+                // self:: 的方法查找作用域是声明类（非覆盖式），但类表键在编译单元内是短名，
+                // 而 CPV 真实类桩/trait 方法位于 FQCN 真实类上。fwd 标记携带 FQCN 供真实类
+                // 分支 class_exists 命中；$cls 保留短键供 VM 段/签名表索引（$MO 支持短键回退）。
                 $cls = $this->curClass;
+                $selfFqcn = $this->preservedClassMap[$this->curClass]
+                    ?? ($this->curNs !== '' ? $this->curNs . '\\' . $this->curClass : $this->curClass);
+                $fwdCls = "\x00fwd:" . ($this->preservedRealSymbols ? $selfFqcn : $cls);
             }
-            $fwdCls = "\x00fwd:" . $cls;
         } else {
             // 显式类名（Cache / Db / OrderService …）：按 namespace + use 别名补全为 FQN，
             // 否则运行期在全局命名空间里找不到真实类（VM 产物整体运行在 namespace {} 里）。
@@ -2372,7 +2583,7 @@ trait VmExprTrait
             }
             // 签名查找用编译期类名（标记只是运行期解析用；PHP 命名实参/引用参数
             // 规格按被调方法的定义类解析，与延迟绑定无关）
-            $argc = $this->compileArgs($c, $code, [], $this->lsbClassOrRaw($cls) . '::' . $mname);
+            $argc = $this->compileArgs($c, $code, [], $this->lsbClassOrRaw($cls) . '::' . $mname, true);
             $code[] = [VmOp::SCALL, $fwdCls ?? $cls, $mname, $argc];
             return;
         }
@@ -2629,12 +2840,13 @@ trait VmExprTrait
                 // 其余类名一律按 namespace + use 别名补全为 FQN（前导反斜杠 ltrim 后即为 FQN）。
                 $cls = $this->resolveClassRef($cls);
             }
-            $argc = $this->compileArgs($c, $code);
+            // 原生允许省略构造括号：new Foo / new Foo() 等价（无参实例化）
+            $argc = $c->is('(') ? $this->compileArgs($c, $code) : 0;
             $code[] = [VmOp::NEW, $cls, $argc];
         } elseif (is_array($t) && $t[0] === T_VARIABLE) {
             $clsVar = $t[1];
             $c->next();
-            $argc = $this->compileArgs($c, $code);
+            $argc = $c->is('(') ? $this->compileArgs($c, $code) : 0;
             // 先压入类名变量，再 NEW_VAR
             $code[] = [VmOp::PUSH_V, $clsVar];
             $code[] = [VmOp::NEW, '__VAR__', $argc];

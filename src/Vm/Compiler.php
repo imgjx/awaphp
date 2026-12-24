@@ -162,6 +162,8 @@ final class VmCompiler
         'preg_replace' => [4],
         'str_replace' => [3], 'str_ireplace' => [3],
         'settype' => [0],
+        // exec(command, &output, &result_code)：输出与返回码均按引用回写，缺失时 $code 恒为 null
+        'exec' => [1, 2], 'proc_open' => [1],
         // 遍历/统计类：数组参数与输出参数按引用传才能真正写回，否则运行期报
         // "must be passed by reference" 且修改丢失（array_walk 不回调出修改、
         // similar_text 的 $percent 恒为 0、parse_str 的 $result 为空）。
@@ -176,11 +178,58 @@ final class VmCompiler
         $this->includeIdx = 0;
     }
 
+    /**
+     * 类保留 VM（ClassPreservingVm）专用：真实 PHP 类/trait 桩会原样保留 `use Trait`
+     * 及适配规则并由 PHP 原生执行，因此编译方法体 VM 字节码时无需把外部 trait
+     * 成员复制进 VM 类表，更不应因 trait 声明在另一个文件而抛错回退。
+     */
+    private bool $allowExternalTraits = false;
+
+    /**
+     * CPV（ClassPreservingVm）模式：类/接口/trait 在产物中拥有真实 PHP 桩。
+     * 此模式下含 self:: 或引用同文件类名的语句可以只回退【单条语句】到
+     * EVAL_STMT（eval 通过 Closure::bind 继承真实类作用域），不再升级为整文件回退。
+     * @var array<string,string> 短类名 => 真实 FQCN
+     */
+    private bool $preservedRealSymbols = false;
+    private array $preservedClassMap = [];
+    /** 当前正在编译的普通类的真实 FQCN（trait/接口/全局代码为 null，避免绑定 trait 作用域） */
+    private ?string $curEvalScopeClass = null;
+
+    public function setAllowExternalTraits(bool $on): void
+    {
+        $this->allowExternalTraits = $on;
+    }
+
+    /** @param array<string,string> $shortToFqcn */
+    public function setPreservedRealSymbols(array $shortToFqcn): void
+    {
+        $this->preservedRealSymbols = true;
+        $this->preservedClassMap = $shortToFqcn;
+        $this->allowExternalTraits = true;
+    }
+
+    /** PHP 常量/类常量名 token（PHP 允许 const NEW / const VAR / const MATCH 等关键字名）。 */
+    private function isConstNameToken($t): bool
+    {
+        if (!is_array($t) || !isset($t[1]) || !is_string($t[1])) {
+            return false;
+        }
+        return (bool) preg_match('/^[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*$/', $t[1]);
+    }
+
     /** 设置原始源码文件上下文（__DIR__/__FILE__ 编译期折值用） */
     public function setSourceContext(string $curFile, string $baseDir): void
     {
         $this->srcFile = $curFile;
         $this->srcDir = $curFile !== '' ? dirname($curFile) : $baseDir;
+    }
+
+    /** 主段 __DIR__/__FILE__ 使用产物运行时路径（内嵌子模块可保留源文件路径上下文） */
+    private bool $runtimeMagicPaths = false;
+    public function setRuntimeMagicPaths(bool $on): void
+    {
+        $this->runtimeMagicPaths = $on;
     }
 
     /**
@@ -198,9 +247,181 @@ final class VmCompiler
         foreach ($names as $k => $v) {
             $n = is_string($v) && $v !== '' ? $v : (is_string($k) && $k !== '' ? $k : '');
             if ($n !== '') {
-                $this->funcNames[$n] = true;
+                $this->funcNames[ltrim($n, '\\')] = true;
             }
         }
+    }
+
+    /**
+     * 登记跨文件外部函数签名到 sigCache（不登记 funcNames）：
+     * 外部函数不在本产物 VM 函数表内，调用应走 CALL_NATIVE 命中其原生函数桩，
+     * 但 sigCache 提供 by-ref 引用位以生成正确的引用实参与 refMask。
+     */
+    public function addExternalFunctionSignatures(array $sigs): void
+    {
+        foreach ($sigs as $k => $sig) {
+            if (is_string($k) && $k !== '' && is_array($sig)) {
+                $this->sigCache[ltrim($k, '\\')] = $sig;
+            }
+        }
+    }
+
+    /** 当前命名空间下函数声明在 VM funcs 表中的键：命名空间为 FQCN，全局命名空间为短名。 */
+    private function functionFuncKey(string $name): string
+    {
+        return $this->curNs !== '' ? $this->curNs . '\\' . $name : $name;
+    }
+
+    /**
+     * 解析 PHP 函数调用名（兼容非限定、限定、\ 全限定、namespace\ 相对与 use function）。
+     * 返回 ['kind'=>'vm'|'native', 'name'=>CALL键或natTbl名, 'sigKey'=>查sigCache的键, 'fallbackSigKey'=>可选]。
+     */
+    private function resolveFunctionCall(string $rawName): array
+    {
+        if (stripos($rawName, 'namespace\\') === 0) {
+            $fqcn = $this->functionFuncKey(ltrim(substr($rawName, 10), '\\'));
+        } elseif ($rawName !== '' && $rawName[0] === '\\') {
+            $fqcn = ltrim($rawName, '\\');
+        } elseif (strpos($rawName, '\\') !== false) {
+            $parts = explode('\\', $rawName);
+            $firstLow = strtolower($parts[0]);
+            if (isset($this->useMap[$firstLow])) {
+                $parts[0] = $this->useMap[$firstLow];
+                $fqcn = implode('\\', $parts);
+            } else {
+                $fqcn = $this->functionFuncKey($rawName);
+            }
+        } else {
+            $low = strtolower($rawName);
+            if (isset($this->funcUseMap[$low])) {
+                $imp = $this->funcUseMap[$low];
+                return isset($this->funcNames[$imp])
+                    ? ['kind' => 'vm', 'name' => $imp, 'sigKey' => $imp]
+                    : ['kind' => 'native', 'name' => $imp, 'sigKey' => $imp];
+            }
+            if ($this->curNs !== '') {
+                $nsKey = $this->curNs . '\\' . $rawName;
+                if (isset($this->funcNames[$nsKey])) {
+                    return ['kind' => 'vm', 'name' => $nsKey, 'sigKey' => $nsKey];
+                }
+                if (isset($this->funcNames[$rawName])) {
+                    return ['kind' => 'vm', 'name' => $rawName, 'sigKey' => $rawName];
+                }
+                // 原生函数：natTbl 存 N\foo，运行期不存在 N\foo 时回退全局 foo（PHP 命名空间回退语义）
+                return ['kind' => 'native', 'name' => $nsKey, 'sigKey' => $nsKey, 'fallbackSigKey' => $rawName];
+            }
+            $fqcn = $rawName;
+        }
+        if (isset($this->funcNames[$fqcn])) {
+            return ['kind' => 'vm', 'name' => $fqcn, 'sigKey' => $fqcn];
+        }
+        return ['kind' => 'native', 'name' => $fqcn, 'sigKey' => $fqcn];
+    }
+
+    /** 计算函数调用的 by-ref 参数位列表：内建引用位 + sigCache 外部/本地函数引用位。 */
+    private function refPositionsFor(array $target): array
+    {
+        $natName = $target['name'];
+        $p = strrpos($natName, '\\');
+        $short = $p !== false ? substr($natName, $p + 1) : $natName;
+        $pos = self::NATIVE_REF_POS[strtolower($short)] ?? [];
+        $refs = $this->sigCache[$target['sigKey']]['refs'] ?? null;
+        if ($refs === null && isset($target['fallbackSigKey'])) {
+            $refs = $this->sigCache[$target['fallbackSigKey']]['refs'] ?? null;
+        }
+        if (is_array($refs)) {
+            foreach ($refs as $k => $v) {
+                $pos[] = (int) $k;
+            }
+        }
+        return array_values(array_unique($pos));
+    }
+
+    /** 统一发射一次已解析的命名函数调用（光标须停在调用 '(' 处）。 */
+    private function compileResolvedCall(string $rawName, Cursor $c, array &$code): void
+    {
+        $target = $this->resolveFunctionCall($rawName);
+        $refPos = $this->refPositionsFor($target);
+        $argc = $this->compileArgs($c, $code, $refPos, $target['sigKey']);
+        if ($argc === 0 && $this->curClass !== '' && strpos($rawName, '\\') === false) {
+            $low = strtolower($rawName);
+            if ($low === 'get_called_class') {
+                $code[] = [VmOp::LSB_CLASS];
+                return;
+            }
+            if ($low === 'get_class') {
+                $code[] = [VmOp::LOAD_THIS];
+                $code[] = [VmOp::CALL_NATIVE, $this->natIdx('get_class'), 1, 0];
+                return;
+            }
+        }
+        if ($target['kind'] === 'vm') {
+            $code[] = [VmOp::CALL, $target['name'], $argc];
+            return;
+        }
+        $refMask = 0;
+        foreach ($refPos as $rp) {
+            if ($rp < $argc) {
+                $refMask |= (1 << $rp);
+            }
+        }
+        $code[] = [VmOp::CALL_NATIVE, $this->natIdx($target['name']), $argc, $refMask];
+    }
+
+    /**
+     * 探测并消费一个后跟 '(' 的函数名（T_STRING / 限定名 / 前导 '\' / namespace\ 相对名），
+     * 非函数调用形态完整恢复光标并返回 false。
+     */
+    private function matchNamedFunctionCall(Cursor $c, &$rawName): bool
+    {
+        $save = $c->pos();
+        $fail = static function () use ($c, $save): bool { $c->seek($save); return false; };
+        $c->skipWs();
+        $first = $c->peek();
+        $rawName = '';
+        if (is_array($first) && $first[0] === T_NAMESPACE) {
+            $c->next();
+            if (!$c->is(T_NS_SEPARATOR)) {
+                return $fail();
+            }
+            $c->next();
+            $c->skipWs();
+            $seg = $c->next();
+            if (!is_array($seg) || $seg[0] !== T_STRING) {
+                return $fail();
+            }
+            $rawName = 'namespace\\' . $seg[1];
+        } elseif (is_array($first) && $first[0] === T_NS_SEPARATOR) {
+            $c->next();
+            $c->skipWs();
+            $seg = $c->next();
+            if (!is_array($seg) || $seg[0] !== T_STRING) {
+                return $fail();
+            }
+            $rawName = '\\' . $seg[1];
+        } elseif (is_array($first) && $first[0] === T_STRING) {
+            $c->next();
+            $rawName = $first[1];
+        } else {
+            return $fail();
+        }
+        while (true) {
+            if (!$c->is(T_NS_SEPARATOR)) {
+                break;
+            }
+            $nx = $c->peekSigAt(1);
+            if (!is_array($nx) || $nx[0] !== T_STRING) {
+                break;
+            }
+            $c->next(); // '\'（is(T_NS_SEPARATOR) 已把光标停在 '\' 上）
+            $c->skipWs();
+            $st = $c->next();
+            $rawName .= '\\' . $st[1];
+        }
+        if (!$c->is('(')) {
+            return $fail();
+        }
+        return true;
     }
 
     /** 消费下一项 include 计划（顺序消费，保证与扫描序一致） */
@@ -214,6 +435,8 @@ final class VmCompiler
 
     /** @var string 当前正在编译的类名（用于 self:: / static:: 解析） */
     private string $curClass = '';
+    /** @var bool 当前正在编译 trait 自身的成员（self:: 须延迟到使用方类解析） */
+    private bool $inTraitMember = false;
     /** @var array<int,array{k:string,id:int}> 中断上下文栈：loop / switch */
     private array $ctxStack = [];
     /** @var array<int,array{idx:int,sw:int}> 待回填的 switch-break 占位 */
@@ -275,6 +498,12 @@ final class VmCompiler
     private string $curNs = '';
     /** @var array<string,string> 顶层 use 别名（小写短名 => 完全限定名） */
     private array $useMap = [];
+    /** @var array<string,string> use function 导入（小写别名 => 函数 FQCN，无前导反斜杠） */
+    private array $funcUseMap = [];
+    /** @var array<string,string> use const 导入（小写别名 => 常量 FQN，无前导反斜杠） */
+    private array $constUseMap = [];
+    /** @var array<int,string> 当前命名空间累计的有效顶层 use 语句源码（供 EVAL_STMT 保持导入上下文） */
+    private array $curEvalUses = [];
     /**
      * try/finally 嵌套栈：每项 ['finallyPc'=>int|null, 'retJmps'=>array, 'hasFinally'=>bool]
      * finallyPc 为 finally 块起始占位索引（编译后回填）；retJmps 收集保护区内被延后返回的
@@ -343,6 +572,223 @@ final class VmCompiler
      *
      * @param array<int,array<int,mixed>> $stmts
      */
+    /**
+     * 若 $tokens[$start] 是【具名】函数声明 T_FUNCTION（非匿名闭包），返回从 T_FUNCTION
+     * 到函数体收尾 '}' 的独立 token 切片；否则返回 null。
+     */
+    private function namedFunctionSliceAt(array $tokens, int $start): ?array
+    {
+        $n = count($tokens);
+        if ($start >= $n || !is_array($tokens[$start]) || $tokens[$start][0] !== T_FUNCTION) {
+            return null;
+        }
+        $i = $start + 1;
+        $skipWsIdx = static function () use (&$i, $tokens, $n): void {
+            while ($i < $n && is_array($tokens[$i]) && in_array($tokens[$i][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                $i++;
+            }
+        };
+        $skipWsIdx();
+        if ($i < $n && (($tokens[$i] === '&') || $this->isAmpNotFollowedByVar($tokens[$i]))) {
+            $i++;
+            $skipWsIdx();
+        }
+        if ($i >= $n || !is_array($tokens[$i]) || $tokens[$i][0] !== T_STRING) {
+            return null; // 匿名闭包：无函数名
+        }
+        $i++;
+        $skipWsIdx();
+        if ($i >= $n || $tokens[$i] !== '(') {
+            return null;
+        }
+        // 跳过形参括号与返回类型，找函数体开 '{'
+        $pd = 0;
+        $seenCloseParen = false;
+        $bodyOpen = null;
+        for ($k = $i; $k < $n; $k++) {
+            $tk = $tokens[$k];
+            if ($tk === '(') { $pd++; }
+            elseif ($tk === ')') { $pd--; if ($pd === 0) { $seenCloseParen = true; } }
+            elseif ($tk === '{' && $seenCloseParen && $pd === 0) { $bodyOpen = $k; break; }
+            elseif ($tk === ';' && $pd === 0) { return null; } // 抽象/接口签名无函数体
+        }
+        if ($bodyOpen === null) {
+            return null;
+        }
+        $bd = 1;
+        for ($m = $bodyOpen + 1; $m < $n; $m++) {
+            $tm = $tokens[$m];
+            if ($tm === '{' || (is_array($tm) && ($tm[0] === T_CURLY_OPEN || (defined('T_DOLLAR_OPEN_CURLY_BRACES') && $tm[0] === T_DOLLAR_OPEN_CURLY_BRACES)))) {
+                $bd++;
+            } elseif ($tm === '}') {
+                $bd--;
+                if ($bd === 0) {
+                    return array_slice($tokens, $start, $m - $start + 1);
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 递归收集块级语句（如 funcsplit 生成的 if (!function_exists(...)) { function f... }）
+     * 中的具名函数声明，跳过类/接口/trait 方法体。结果 name => 独立声明切片。
+     * @param array<string,array<int,mixed>> $out
+     */
+    private function collectNestedNamedFunctions(array $tokens, array &$out): void
+    {
+        $n = count($tokens);
+        for ($i = 0; $i < $n; $i++) {
+            $t = $tokens[$i];
+            if (!is_array($t)) {
+                continue;
+            }
+            if (in_array($t[0], [T_CLASS, T_INTERFACE, T_TRAIT], true)) {
+                // 跳过 ::class 与匿名类以外的类体；类方法不属于全局函数
+                $prev = null;
+                for ($p = $i - 1; $p >= 0; $p--) {
+                    if (is_array($tokens[$p]) && in_array($tokens[$p][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) { continue; }
+                    $prev = $tokens[$p];
+                    break;
+                }
+                if (is_array($prev) && in_array($prev[0], [T_DOUBLE_COLON, T_NEW], true)) {
+                    continue;
+                }
+                $classSkipDone = false;
+                for ($k = $i + 1; $k < $n && !$classSkipDone; $k++) {
+                    if ($tokens[$k] === '{') {
+                        $bd = 1;
+                        for ($m = $k + 1; $m < $n; $m++) {
+                            $tm = $tokens[$m];
+                            if ($tm === '{' || (is_array($tm) && ($tm[0] === T_CURLY_OPEN || (defined('T_DOLLAR_OPEN_CURLY_BRACES') && $tm[0] === T_DOLLAR_OPEN_CURLY_BRACES)))) { $bd++; }
+                            elseif ($tm === '}') {
+                                $bd--;
+                                if ($bd === 0) {
+                                    $i = $m;
+                                    $classSkipDone = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!$classSkipDone) { $i = $n; }
+                    } elseif ($tokens[$k] === ';') {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if ($t[0] === T_FUNCTION) {
+                $slice = $this->namedFunctionSliceAt($tokens, $i);
+                if ($slice !== null) {
+                    $c = new Cursor($slice);
+                    $c->skipWs();
+                    $c->next(); // function
+                    $c->skipWs();
+                    if ($this->isAmpNotFollowedByVar($c->peek()) || $c->is('&')) {
+                        $c->next();
+                        $c->skipWs();
+                    }
+                    $name = (string) $c->peek()[1];
+                    if ($name !== '' && !isset($out[$name])) {
+                        $out[$name] = $slice;
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 将 `namespace X { ... }`（含全局 `namespace { ... }`）改写为 `namespace X; ...`。
+     * @param array<int,mixed> $tokens
+     * @return array<int,mixed>
+     */
+    private function flattenBracketedNamespaces(array $tokens): array
+    {
+        $out = [];
+        $n = count($tokens);
+        for ($i = 0; $i < $n; $i++) {
+            $t = $tokens[$i];
+            if (!is_array($t) || $t[0] !== T_NAMESPACE) {
+                $out[] = $t;
+                continue;
+            }
+            // 排除 `namespace\Foo` 相对名（PHP 8 已是 T_NAME_RELATIVE，这里兼容旧词形）
+            $j = $i + 1;
+            while ($j < $n && is_array($tokens[$j]) && $tokens[$j][0] === T_WHITESPACE) {
+                $j++;
+            }
+            if ($j < $n && is_array($tokens[$j]) && $tokens[$j][0] === T_NS_SEPARATOR) {
+                $out[] = $t;
+                continue;
+            }
+            $nameToks = [];
+            $k = $i + 1;
+            $openIdx = null;
+            for (; $k < $n; $k++) {
+                $tk = $tokens[$k];
+                if ($tk === '{') {
+                    $openIdx = $k;
+                    break;
+                }
+                if ($tk === ';') {
+                    break; // 分号式命名空间原样保留
+                }
+                if (is_array($tk) && $tk[0] === T_NAME_QUALIFIED) {
+                    foreach (explode('\\', $tk[1]) as $pi => $part) {
+                        if ($part === '') { continue; }
+                        if ($pi > 0) { $nameToks[] = [T_NS_SEPARATOR, '\\']; }
+                        $nameToks[] = [T_STRING, $part];
+                    }
+                } else {
+                    $nameToks[] = $tk;
+                }
+            }
+            if ($openIdx === null) {
+                $out[] = $t;
+                continue;
+            }
+            // 找匹配的 }
+            $bd = 1;
+            $closeIdx = null;
+            for ($m = $openIdx + 1; $m < $n; $m++) {
+                $tm = $tokens[$m];
+                if ($tm === '{') {
+                    $bd++;
+                } elseif ($tm === '}') {
+                    $bd--;
+                    if ($bd === 0) {
+                        $closeIdx = $m;
+                        break;
+                    }
+                } elseif (is_array($tm) && ($tm[0] === T_CURLY_OPEN || (defined('T_DOLLAR_OPEN_CURLY_BRACES') && $tm[0] === T_DOLLAR_OPEN_CURLY_BRACES))) {
+                    $bd++;
+                }
+            }
+            if ($closeIdx === null) {
+                $out[] = $t;
+                continue;
+            }
+            // 去掉 nameToks 尾部空白后接 ';'，保证 detokenize 合法
+            while ($nameToks !== [] && is_array($nameToks[count($nameToks) - 1])
+                && $nameToks[count($nameToks) - 1][0] === T_WHITESPACE) {
+                array_pop($nameToks);
+            }
+            $inner = array_slice($tokens, $openIdx + 1, $closeIdx - $openIdx - 1);
+            $out[] = $t;
+            foreach ($nameToks as $nt) {
+                $out[] = $nt;
+            }
+            $out[] = ';';
+            $out[] = [T_WHITESPACE, ' '];
+            foreach ($this->flattenBracketedNamespaces($inner) as $it) {
+                $out[] = $it;
+            }
+            $out[] = [T_WHITESPACE, ' '];
+            $i = $closeIdx;
+        }
+        return $out;
+    }
+
     private function prescanNamespaceContext(array $stmts): void
     {
         foreach ($stmts as $stmt) {
@@ -367,6 +813,9 @@ final class VmCompiler
                     break;
                 }
                 $this->curNs = trim($ns, '\\');
+                $this->useMap = [];
+                $this->funcUseMap = [];
+                $this->constUseMap = [];
                 continue;
             }
             if ($sig[0][0] === T_USE) {
@@ -376,70 +825,90 @@ final class VmCompiler
     }
 
     /**
-     * 解析一条顶层 use 语句，填充别名表（键统一小写：PHP 类名大小写不敏感）。
-     * 支持 `use A\B;`、`use A\B as C;`、`use A\{B, C as D};`；
-     * `use function ...` / `use const ...` 不参与类名解析，直接跳过。
+     * 解析一条顶层 use 语句，填充类别名表（useMap）与函数别名表（funcUseMap）。
+     * 支持 `use A\B;`、`use A\B as C;`、`use function A\f as g;`、`use const A\K;`、
+     * 组语法 `use A\{B, function f as g, const K};`（const 导入不登记别名，仅记入 curEvalUses）。
      *
-     * @param array<int,mixed> $sig
+     * @param array<int,mixed> $sig 已去除空白/注释的 use 语句 token
      */
     private function scanUseStatement(array $sig): void
     {
         $n = count($sig);
         $i = 1;
-        if ($i < $n && is_array($sig[$i]) && in_array($sig[$i][0], [T_FUNCTION, T_CONST], true)) {
-            return;
+        $defKind = 'class';
+        if ($i < $n && is_array($sig[$i])) {
+            if ($sig[$i][0] === T_FUNCTION) { $defKind = 'function'; $i++; }
+            elseif ($sig[$i][0] === T_CONST) { $defKind = 'const'; $i++; }
         }
-        $prefix = '';
-        $name = '';
-        $alias = '';
-        // 状态：0=收集名字 1=AS 之后收集别名
-        $state = 0;
-        for (; $i < $n; $i++) {
-            $t = $sig[$i];
-            if (is_array($t) && $t[0] === T_AS) {
-                $state = 1;
-                $alias = '';
-                continue;
+        $emitItem = function (string $kind, string $fqn, string $alias): void {
+            $fqn = trim($fqn, '\\');
+            if ($fqn === '') {
+                return;
             }
-            if (is_array($t) && ($t[0] === T_STRING || $t[0] === T_NS_SEPARATOR)) {
-                if ($state === 1) {
-                    $alias .= $t[1];
-                } else {
-                    $name .= $t[1];
-                }
-                continue;
-            }
-            if (is_string($t) && $t === '{') {
-                // 组语法 use A\{B, C as D};
-                $prefix = rtrim($name, '\\');
-                $name = '';
-                continue;
-            }
-            if (is_string($t) && ($t === ',' || $t === '}' || $t === ';')) {
-                if ($name !== '' || $alias !== '') {
-                    $fqn = trim(($prefix !== '' ? $prefix . '\\' : '') . trim($name, '\\'), '\\');
-                    if ($fqn !== '') {
-                        $p = strrpos($fqn, '\\');
-                        $short = $alias !== '' ? $alias : ($p !== false ? substr($fqn, $p + 1) : $fqn);
-                        $this->useMap[strtolower($short)] = $fqn;
-                    }
-                }
-                $name = '';
-                $alias = '';
-                $state = 0;
-                if ($t === '}') {
-                    $prefix = '';
-                }
-                continue;
-            }
-        }
-        // 语句末尾（无 ';' 的极端情况）补登记
-        if ($name !== '') {
-            $fqn = trim(($prefix !== '' ? $prefix . '\\' : '') . trim($name, '\\'), '\\');
-            if ($fqn !== '') {
-                $short = $alias !== '' ? $alias : (($p = strrpos($fqn, '\\')) !== false ? substr($fqn, $p + 1) : $fqn);
+            $p = strrpos($fqn, '\\');
+            $short = $alias !== '' ? $alias : ($p !== false ? substr($fqn, $p + 1) : $fqn);
+            if ($kind === 'const') {
+                $this->constUseMap[strtolower($short)] = $fqn;
+            } elseif ($kind === 'function') {
+                $this->funcUseMap[strtolower($short)] = $fqn;
+            } else {
                 $this->useMap[strtolower($short)] = $fqn;
             }
+        };
+        $readName = static function () use (&$i, $n, $sig): string {
+            $s = '';
+            for (; $i < $n; $i++) {
+                $t = $sig[$i];
+                if (is_array($t) && ($t[0] === T_STRING || $t[0] === T_NS_SEPARATOR
+                    || (defined('T_NAME_QUALIFIED') && $t[0] === T_NAME_QUALIFIED)
+                    || (defined('T_NAME_FULLY_QUALIFIED') && $t[0] === T_NAME_FULLY_QUALIFIED))) {
+                    $s .= $t[1];
+                    continue;
+                }
+                break;
+            }
+            return $s;
+        };
+
+        $prefix = '';
+        $inGroup = false;
+        while ($i < $n) {
+            $t = $sig[$i];
+            if (is_string($t) && $t === ';') {
+                break;
+            }
+            if (is_string($t) && $t === '}') {
+                $i++;
+                $inGroup = false;
+                $prefix = '';
+                continue;
+            }
+            if (is_string($t) && $t === ',') {
+                $i++;
+                continue;
+            }
+            $iterStart = $i;
+            $kind = $defKind;
+            if (is_array($sig[$i]) && ($sig[$i][0] === T_FUNCTION || $sig[$i][0] === T_CONST)) {
+                $kind = $sig[$i][0] === T_FUNCTION ? 'function' : 'const';
+                $i++;
+            }
+            $name = $readName();
+            if ($i < $n && is_string($sig[$i]) && $sig[$i] === '{') {
+                $prefix = rtrim($name, '\\');
+                $inGroup = true;
+                $i++;
+                continue;
+            }
+            $alias = '';
+            if ($i < $n && is_array($sig[$i]) && $sig[$i][0] === T_AS) {
+                $i++;
+                $alias = $readName();
+            }
+            $fqn = ($inGroup && $prefix !== '' ? $prefix . '\\' : '') . $name;
+            $emitItem($kind, $fqn, $alias);
+            if ($i === $iterStart) { $i++; }
+            // 不前进过多：让下一轮循环消费 ',' / '}' / ';'
         }
     }
 
@@ -509,28 +978,23 @@ final class VmCompiler
                 $name = (string) $t[1];
                 $lead = ($id === T_NAME_FULLY_QUALIFIED);
                 $rel = (defined('T_NAME_RELATIVE') && $id === T_NAME_RELATIVE);
-                $parts = explode('\\', ltrim($name, '\\'));
                 if ($rel) {
-                    // namespace\Foo → namespace \ Foo
-                    array_unshift($parts, '');
-                }
-                if ($lead) {
+                    // namespace\Foo\Bar → T_NAMESPACE + '\' + T_STRING(Foo) + '\' + T_STRING(Bar)
+                    $out[] = [T_NAMESPACE, 'namespace'];
                     $out[] = [T_NS_SEPARATOR, '\\'];
-                }
-                $n = count($parts);
-                for ($i = 0; $i < $n; $i++) {
-                    $seg = $parts[$i];
-                    if ($seg === '' && $rel && $i === 0) {
-                        $out[] = [T_NAMESPACE, 'namespace'];
+                    $rest = preg_replace('/^namespace\\\\/i', '', $name);
+                    $parts = array_values(array_filter(explode('\\', $rest), static fn ($s) => $s !== ''));
+                } else {
+                    if ($lead) {
                         $out[] = [T_NS_SEPARATOR, '\\'];
-                        continue;
                     }
+                    $parts = array_values(array_filter(explode('\\', ltrim($name, '\\')), static fn ($s) => $s !== ''));
+                }
+                foreach ($parts as $i => $seg) {
                     if ($i > 0) {
                         $out[] = [T_NS_SEPARATOR, '\\'];
                     }
-                    if ($seg !== '') {
-                        $out[] = [T_STRING, $seg];
-                    }
+                    $out[] = [T_STRING, $seg];
                 }
                 continue;
             }
@@ -554,8 +1018,17 @@ final class VmCompiler
         // "T_STRING + T_NS_SEPARATOR" 序列与裸 '&'，使整套旧分词逻辑（专为 7.4 编写）
         // 无需逐处改造即可消费 8.0+ 源码，显著减少"VM 不支持的词法"回退。
         $body = $this->normalizeTokens($body);
+        // 花括号命名空间 `namespace X { ... }` 规范化为等价的 `namespace X; ...` 序列。
+        // PHP 本身禁止同一文件混用两种形式、也禁止括号命名空间嵌套，因此此扁平化与原生
+        // 语义严格等价，同时让 StatementSplitter / CPV / use 预扫描按统一的顶层语句工作。
+        $body = $this->flattenBracketedNamespaces($body);
         $this->tokens = $body;
         $this->pos = 0;
+        $this->curNs = '';
+        $this->useMap = [];
+        $this->funcUseMap = [];
+        $this->constUseMap = [];
+        $this->curEvalUses = [];
         // main 作用域的 goto/label 状态（函数/方法作用域在各自入口换新）
         $this->labelTab = [];
         $this->pendingGotos = [];
@@ -575,15 +1048,17 @@ final class VmCompiler
                 throw VmUnsupported::fileLevel('顶层 enum 声明：VM 走不透明载荷兜底');
             }
         }
-        // 预扫描：常量名 / case 标签被写成关键字（`const new` / `case list` / `case fn`）。
-        // PHP 允许关键字作为类常量名 / enum case 名（大小写敏感标识符），但 VM 的
-        // const/case 编译只认 T_STRING，遇到 T_NEW/T_LIST/T_MATCH 等会静默丢弃，
-        // 运行期 `Cfg::new` 变成 Undefined constant / 输出为空。这里整体回退不透明载荷，
-        // 让 eval 单元内 100% 原生语义。
+        // 预扫描：仅检查 const 声明名是否为合法标识符 token。
+        // 注意：
+        //  1) PHP 允许类常量关键字名（const NEW = ... / const VAR = ...），token 为
+        //     T_NEW / T_VAR 等，但文本是合法标识符——isConstNameToken 放行，编译分支也已支持；
+        //  2) 绝不能把 switch 的 case 标签当标识符检查！case 后面是任意表达式：
+        //     数字编码层会把 `case 1:` 改写成 `case(0x..+0):`，状态机还会生成 `case $var:`，
+        //     旧实现因此把大量完全正常的 switch 误判为"case 关键字名"整文件回退。
         $tn = count($this->tokens);
         for ($ti = 0; $ti < $tn; $ti++) {
             $tt = $this->tokens[$ti];
-            if (!is_array($tt) || ($tt[0] !== T_CONST && $tt[0] !== T_CASE)) {
+            if (!is_array($tt) || $tt[0] !== T_CONST) {
                 continue;
             }
             $tj = $ti + 1;
@@ -591,28 +1066,34 @@ final class VmCompiler
                 && in_array($this->tokens[$tj][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
                 $tj++;
             }
-            if ($tj >= $tn) {
-                continue;
-            }
-            $nx = $this->tokens[$tj];
-            $isName = is_array($nx) && $nx[0] === T_STRING;
-            $isVal = is_array($nx) && in_array($nx[0], [T_LNUMBER, T_DNUMBER, T_CONSTANT_ENCAPSED_STRING], true);
-            if ($tt[0] === T_CONST && !$isName) {
-                throw VmUnsupported::fileLevel('const 常量为关键字名：VM 走不透明载荷兜底');
-            }
-            if ($tt[0] === T_CASE && !$isName && !$isVal) {
-                throw VmUnsupported::fileLevel('case 标签为关键字名：VM 走不透明载荷兜底');
+            if ($tj < $tn && !$this->isConstNameToken($this->tokens[$tj])) {
+                throw VmUnsupported::fileLevel('const 常量名不是合法标识符：VM 走不透明载荷兜底');
             }
         }
         // 预扫描：收集全程序 const 声明的常量名，使标识符解析能识别「运行期定义的常量」
         // （PHP 的常量在运行期才存在，编译期 defined() 看不到，需按名发射 CONST_FETCH）
+        $preConstNs = '';
         foreach ($stmts as $stmt) {
-            if ($this->firstSig($stmt) !== T_CONST) {
+            $sig0Stmt = $this->firstSig($stmt);
+            if ($sig0Stmt === T_NAMESPACE) {
+                $nsBuf = '';
+                $nsStarted = false;
+                foreach ($stmt as $tk) {
+                    if (is_array($tk) && $tk[0] === T_NAMESPACE) { $nsStarted = true; continue; }
+                    if (!$nsStarted) { continue; }
+                    if (is_array($tk) && ($tk[0] === T_STRING || $tk[0] === T_NS_SEPARATOR)) { $nsBuf .= $tk[1]; continue; }
+                    if (is_array($tk) && in_array($tk[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) { continue; }
+                    break;
+                }
+                $preConstNs = trim($nsBuf, '\\');
+                continue;
+            }
+            if ($sig0Stmt !== T_CONST) {
                 continue;
             }
             foreach ($stmt as $tk) {
                 if (is_array($tk) && $tk[0] === T_STRING) {
-                    $this->constNames[$tk[1]] = true;
+                    $this->constNames[$tk[1]] = $preConstNs !== '' ? $preConstNs . '\\' . $tk[1] : $tk[1];
                 }
             }
         }
@@ -621,17 +1102,35 @@ final class VmCompiler
         // 全集，才能正确分流「用户函数 → CALL（VM 函数表）」与「原生函数 → CALL_NATIVE」。
         // 带属性的函数声明（#[A] function f()）同样要登记，否则调用点会按原生函数
         // 编译，而函数本体已进 VM 字节码表——运行期 Call to undefined function。
+        $prescanFnNs = '';
         foreach ($stmts as $stmt) {
             $s = $this->stripLeadingAttributes($stmt);
+            if ($this->firstSig($s) === T_NAMESPACE) {
+                $ns = '';
+                foreach ($s as $tk) {
+                    if (is_array($tk) && $tk[0] === T_NAMESPACE) { continue; }
+                    if (is_array($tk) && ($tk[0] === T_STRING || $tk[0] === T_NS_SEPARATOR)) { $ns .= $tk[1]; continue; }
+                    if (is_array($tk) && in_array($tk[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) { continue; }
+                    break;
+                }
+                $prescanFnNs = trim($ns, '\\');
+                continue;
+            }
             if ($this->firstSig($s) !== T_FUNCTION) {
                 continue;
             }
+            $fnNameShort = '';
             foreach ($s as $tk) {
                 if (is_array($tk) && $tk[0] === T_STRING) {
-                    $this->funcNames[$tk[1]] = true;
+                    $fnNameShort = $tk[1];
                     break;
                 }
             }
+            if ($fnNameShort === '') {
+                continue;
+            }
+            $fnKey = ($prescanFnNs !== '' ? $prescanFnNs . '\\' : '') . $fnNameShort;
+            $this->funcNames[$fnKey] = true;
             // 引用返回预登记（function &g()）：& 在 PHP 8.1+ 是
             // T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG（其后是函数名而非
             // 变量），8.0- 是裸 '&'。调用点 $r = &g() 发射 CALL_RR 的依据，
@@ -645,16 +1144,36 @@ final class VmCompiler
             }
             if (count($sig2) >= 2 && $sig2[0][0] === T_FUNCTION
                 && ($this->isAmpNotFollowedByVar($sig2[1]) || $sig2[1] === '&')) {
-                foreach ($sig2 as $tk) {
-                    if (is_array($tk) && $tk[0] === T_STRING) {
-                        $this->funcRef[$tk[1]] = true;
-                        break;
-                    }
-                }
+                $this->funcRef[$fnKey] = true;
             }
             // 顺带登记签名（形参名顺序 + 引用/可变标志），供命名实参重排与
             // by-ref 引用句柄发射使用（调用点可先于声明出现，故必须预扫描）。
-            $this->prescanSignature($s);
+            $this->prescanSignature($s, $prescanFnNs !== '' ? $prescanFnNs . '\\' : '');
+        }
+        // 预扫描块级语句内的具名函数声明（如 funcsplit 的
+        // `if (!function_exists('f')) { function f(&$x) { ... } }`）：
+        // 若漏掉它们，调用点会按「未知原生函数」编译并把引用参数按值传副本，
+        // 像 `_fs_inc($w)` 这类辅助函数只改副本 → 外层变量永不递增 → 死循环。
+        $nestedFns = [];
+        foreach ($stmts as $stmt) {
+            $eff0 = $this->effectiveDeclSig($this->stripLeadingAttributes($stmt));
+            if (in_array($eff0, [T_CLASS, T_INTERFACE, T_TRAIT], true)) {
+                continue;
+            }
+            $this->collectNestedNamedFunctions($stmt, $nestedFns);
+        }
+        foreach ($nestedFns as $fnName => $fnStmt) {
+            $this->funcNames[$fnName] = true;
+            $sig2 = [];
+            foreach ($fnStmt as $tk) {
+                if (is_array($tk) && in_array($tk[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) { continue; }
+                $sig2[] = $tk;
+            }
+            if (count($sig2) >= 2 && $sig2[0][0] === T_FUNCTION
+                && ($this->isAmpNotFollowedByVar($sig2[1]) || $sig2[1] === '&')) {
+                $this->funcRef[$fnName] = true;
+            }
+            $this->prescanSignature($fnStmt);
         }
         // 预扫描：收集全部顶层类/trait/接口名。语句引用了 VM 类却又编译失败时，
         // EVAL_STMT 兜退会在运行期致命（VM 类只是字节码，不是真实 PHP 类，
@@ -730,6 +1249,40 @@ final class VmCompiler
      */
     private function compileTopStatement(array $stmt): void
     {
+        $sig0 = $this->firstSig($stmt);
+        // namespace / 顶层 use 是纯编译期声明：上下文已在 curNs / useMap 中维护，
+        // 不发运行期指令，也避免把它们误送 EVAL_STMT 执行。
+        if ($sig0 === T_NAMESPACE) {
+            $ns = '';
+            foreach ($stmt as $tk) {
+                if (is_array($tk) && $tk[0] === T_NAMESPACE) { continue; }
+                if (is_array($tk) && ($tk[0] === T_STRING || $tk[0] === T_NS_SEPARATOR)) { $ns .= $tk[1]; continue; }
+                if (is_array($tk) && in_array($tk[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) { continue; }
+                break;
+            }
+            $this->curNs = trim($ns, '\\');
+            $this->useMap = [];
+            $this->funcUseMap = [];
+            $this->constUseMap = [];
+            $this->curEvalUses = [];
+            return;
+        }
+        if ($sig0 === T_USE) {
+            $sig = [];
+            foreach ($stmt as $tk) {
+                if (is_array($tk) && in_array($tk[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) { continue; }
+                $sig[] = $tk;
+            }
+            $this->scanUseStatement($sig);
+            $useSrc = trim($this->detokenize($stmt));
+            if ($useSrc !== '' && substr($useSrc, -1) !== ';') {
+                $useSrc .= ';';
+            }
+            if ($useSrc !== '') {
+                $this->curEvalUses[] = $useSrc;
+            }
+            return;
+        }
         // 按"有效声明关键字"分发（跳过前导属性块与 final/abstract/readonly
         // 修饰符），否则 `final class Foo {}` / `#[A] function f() {}` 会被
         // 错送 EVAL_STMT 兜底——原生定义的类/函数体内引用 VM 函数表符号时

@@ -150,18 +150,26 @@ final class AntiTamper
         }
         // P3：独立 shutdown —— 守卫行自校验 + 尾区，走另一条代码路径（分散触发点）
         if ($shutdown && $multipoint) {
-            $g .= '$sfb=function()use(' . $mName . ',$tail){';
+            // 哈希值直接经 use 按值捕获局部变量 $eName，不再从 $GLOBALS 读取：
+            // 本守卫行在函数/方法/闭包内被 include（如 VM INCLUDE_RT 桥接闭包）时，
+            // 局部变量不在 $GLOBALS 中，旧写法会取到空串导致 shutdown 误判篡改 exit(1)。
+            $g .= '$sfb=function()use(' . $mName . ',' . $eName . ',$tail){';
             $g .= '$c=@file_get_contents(' . $mName . ');';
             $g .= '$p=strpos($c,\'' . $needle . '\');if($p===false)exit(1);';
             $g .= '$e=strpos($c,"\\n",$p);';
             $g .= '$line=($e===false)?substr($c,$p):substr($c,$p,$e-$p);';
-            $g .= '$eh=$GLOBALS[\'' . ltrim($eName, '$') . '\']??\'\';';
-            $g .= '$line=str_replace($eh,\'' . $zeros . '\',$line);';
-            $g .= 'if(sha1($line)!==$eh)exit(1);';
+            $g .= '$line=str_replace(' . $eName . ',\'' . $zeros . '\',$line);';
+            $g .= 'if(sha1($line)!==' . $eName . ')exit(1);';
             $g .= '$b=($e===false)?\'\':substr($c,$e+1);';
             $g .= 'if(!$tail($b))exit(1);};';
             $g .= 'register_shutdown_function($sfb);';
         }
+
+        // 守卫变量隔离：$g 经 @eval 执行时会继承宿主 include/eval 的局部作用域，
+        // 若平铺声明 $p/$c/$b 等短变量，在 VM INCLUDE_RT 桥接（引用绑定帧变量）下会
+        // 直接覆盖被包含文件调用方的同名变量。包进 IIFE 并显式捕获两个标记变量，
+        // shutdown 闭包已通过 use 按值捕获所需句柄，行为不变、零外部变量泄漏。
+        $g = '(function()use(' . $mName . ',' . $eName . '){' . $g . '})();';
 
         // 构建期自检：$g 会被编码后 eval，文件级 php -l 覆盖不到它，此处单独校验
         if (!$this->syntaxOk($g)) {
@@ -177,10 +185,12 @@ final class AntiTamper
         // 攻击者改 blob 一个字节就能让 gzinflate 静默失败、@eval 不执行，自校验根本没机会跑。
         // 这里在 eval 之外先比对「解码后 gz 数据」的 sha1 —— 改 blob 任意字节即终止，
         // 且不依赖 eval 是否成功。之后仍走 $g 内的掩码法自校验（对守卫行整体求哈希）。
+        $gbVar = $style->varName('antitamper-blob');
+        $gVar  = $style->varName('antitamper-run');
         $tpl = $mName . '=__FILE__;' . $eName . "='" . $zeros . "';"
-            . "\$gb=base64_decode('" . $blob . "');"
-            . "if(sha1(\$gb)!=='" . $gzHash . "'){" . $fail . "}"
-            . "\$g=@eval(gzinflate(\$gb));";
+            . $gbVar . "=base64_decode('" . $blob . "');"
+            . "if(sha1(" . $gbVar . ")!=='" . $gzHash . "'){" . $fail . "}"
+            . $gVar . '=@eval(gzinflate(' . $gbVar . '));';
         // 逐层壳自保护：norename 模式（不动变量名，否则 needle 自匹配 / 全局哈希变量名失配）
         if (!empty($shieldOpts['shield'])) {
             $tpl = ShellProtector::protect(

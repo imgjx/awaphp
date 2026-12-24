@@ -69,31 +69,39 @@ final class EvalShell
         $scheme = $this->pick('eval-scheme-' . $idx, 0, 3);
         $seed = $this->bytes('eval-seed-' . $idx, 8);
 
+        // 临时变量用逐层独立拟真名，避免嵌套 eval / INCLUDE_RT 桥接共享局部作用域时
+        // 与宿主帧变量或其他壳层临时变量同名覆盖（与 AntiStrip 的策略一致）。
+        $vP = $style->varName('eval-p-' . $idx);
+        $vD = $style->varName('eval-d-' . $idx);
+        $vR = $style->varName('eval-r-' . $idx);
+        $vK = $style->varName('eval-k-' . $idx);
+        $vX = $style->varName('eval-x-' . $idx);
+
         switch ($scheme) {
             case 0: // gzdeflate + base64
                 $payload = base64_encode((string) gzdeflate($inner, 9));
-                $decode = '$d=gzinflate(base64_decode($p));';
+                $decode = $vD . '=gzinflate(base64_decode(' . $vP . '));';
                 break;
             case 1: // XOR 流加密（密钥由 seed 派生，不单独存储）
                 $k = substr(hash('sha256', $seed, true), 0, 8);
                 $payload = base64_encode($seed . $this->xorStr($inner, $k));
-                $decode = '$r=base64_decode($p);'
-                    . '$k=substr(hash(\'sha256\',substr($r,0,8),true),0,8);'
-                    . '$x=substr($r,8);'
-                    . '$d=$x^substr(str_repeat($k,(int)(strlen($x)/8)+2),0,strlen($x));';
+                $decode = $vR . '=base64_decode(' . $vP . ');'
+                    . $vK . '=substr(hash(\'sha256\',substr(' . $vR . ',0,8),true),0,8);'
+                    . $vX . '=substr(' . $vR . ',8);'
+                    . $vD . '=' . $vX . '^substr(str_repeat(' . $vK . ',(int)(strlen(' . $vX . ')/8)+2),0,strlen(' . $vX . '));';
                 break;
             case 2: // gzdeflate 后再 XOR（双变换）
                 $k = substr(hash('sha256', $seed, true), 0, 8);
                 $payload = base64_encode($seed . $this->xorStr((string) gzdeflate($inner, 9), $k));
-                $decode = '$r=base64_decode($p);'
-                    . '$k=substr(hash(\'sha256\',substr($r,0,8),true),0,8);'
-                    . '$x=substr($r,8);'
-                    . '$x=$x^substr(str_repeat($k,(int)(strlen($x)/8)+2),0,strlen($x));'
-                    . '$d=gzinflate($x);';
+                $decode = $vR . '=base64_decode(' . $vP . ');'
+                    . $vK . '=substr(hash(\'sha256\',substr(' . $vR . ',0,8),true),0,8);'
+                    . $vX . '=substr(' . $vR . ',8);'
+                    . $vX . '=' . $vX . '^substr(str_repeat(' . $vK . ',(int)(strlen(' . $vX . ')/8)+2),0,strlen(' . $vX . '));'
+                    . $vD . '=gzinflate(' . $vX . ');';
                 break;
             default: // strrev + gzdeflate + base64
                 $payload = base64_encode(strrev((string) gzdeflate($inner, 9)));
-                $decode = '$d=gzinflate(strrev(base64_decode($p)));';
+                $decode = $vD . '=gzinflate(strrev(base64_decode(' . $vP . ')));';
                 break;
         }
 
@@ -113,11 +121,11 @@ final class EvalShell
         }
         // 诱饵：随机 base64 串，永不使用，毒化"解码全部 base64"的批量工具
         $src .= $decoy . "='" . base64_encode($this->bytes('eval-decoy-' . $idx, 48)) . "';";
-        $src .= '$p=' . $vars[0];
+        $src .= $vP . '=' . $vars[0];
         for ($j = 1; $j < count($parts); $j++) {
             $src .= '.' . $vars[$j];
         }
-        $src .= ';' . $decode . ($propagate ? 'return @eval($d);' : '@eval($d);');
+        $src .= ';' . $decode . ($propagate ? 'return @eval(' . $vD . ');' : '@eval(' . $vD . ');');
         return $src;
     }
 

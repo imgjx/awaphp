@@ -78,7 +78,7 @@ final class StatementSplitter
                 $terminator = true;
             } elseif ($char === '{') {
                 // v1.2.7：动态成员访问 $obj->{$expr} 的 '{' 不是语句块，按表达式括号处理
-                if ($pdepth > 0 || $eDepth > 0 || self::isMemberAccessBrace($tokens, $i)) {
+                if ($pdepth > 0 || $bdepth > 0 || $eDepth > 0 || self::isMemberAccessBrace($tokens, $i)) {
                     $eDepth++;
                 } else {
                     $depth++;
@@ -97,7 +97,7 @@ final class StatementSplitter
                     //  b) 后续紧跟 ';'（如 `$f = function(){};`、`if(){};`）→ 分号才是
                     //     真正的终结符，必须与 '}' 归入同一区间；否则 ';' 被切到下一区间，
                     //     调用方保留前半段时会丢掉分号 → 产物 Parse error。
-                    if ($depth === 0 && !self::nextIsContinuation($tokens, $i) && !self::nextIsSemicolon($tokens, $i)) {
+                    if ($depth === 0 && $bdepth === 0 && $pdepth === 0 && !self::nextIsContinuation($tokens, $i) && !self::nextIsSemicolon($tokens, $i)) {
                         $terminator = true;
                     }
                 }
@@ -178,7 +178,7 @@ final class StatementSplitter
                 // （闭包/match/匿名类体）或已处于表达式括号上下文中的，一律按表达式
                 // 括号处理——它们的 } 不是语句终结符。
                 // v1.2.7：动态成员访问 $obj->{$expr} 的 '{' 同理（见 isMemberAccessBrace）。
-                if ($pdepth > 0 || $eDepth > 0 || self::isMemberAccessBrace($tokens, $i)) {
+                if ($pdepth > 0 || $bdepth > 0 || $eDepth > 0 || self::isMemberAccessBrace($tokens, $i)) {
                     $eDepth++;
                 } else {
                     $depth++;
@@ -194,7 +194,7 @@ final class StatementSplitter
                     if ($depth > 0) {
                         $depth--;
                     }
-                    if ($depth === 0 && !self::nextIsContinuation($tokens, $i)) {
+                    if ($depth === 0 && $bdepth === 0 && $pdepth === 0 && !self::nextIsContinuation($tokens, $i)) {
                         self::flush($out, $cur);
                     }
                 }
@@ -342,13 +342,49 @@ final class StatementSplitter
         for ($j = $i + 1; $j < $n; $j++) {
             $t = $tokens[$j];
             if (!is_array($t)) {
-                continue;
+                // 字符串符号 token（如 ';'）紧跟在 '}' 后：绝非续体关键字，立即终止前瞻。
+                return false;
             }
             $type = $t[0];
             if (in_array($type, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
                 continue;
             }
-            return in_array($type, [T_ELSE, T_ELSEIF, T_CATCH, T_FINALLY, T_WHILE], true);
+            if (in_array($type, [T_ELSE, T_ELSEIF, T_CATCH, T_FINALLY], true)) {
+                return true;
+            }
+            if ($type === T_WHILE) {
+                // 只有 do { ... } while (...) 的 '}' 后 T_WHILE 才是续体。
+                // 普通 `while (A) { ... } while (B) { ... }` 中第一个 '}' 必须终结当前语句，
+                // 否则两个相邻 while 被合并成一条语句，后一个循环被静默丢弃。
+                return self::isDoBlockClose($tokens, $i);
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /**
+     * 判断 $closeIdx 处的 '}' 是否闭合一个 `do { ... }` 语句块（其匹配 '{' 的前一个
+     * 有效 token 为 T_DO）。向前按花括号配对（跳过注释/字符串/插值括号）定位匹配 '{'。
+     */
+    private static function isDoBlockClose(array $tokens, int $closeIdx): bool
+    {
+        $d = 0;
+        for ($j = $closeIdx; $j >= 0; $j--) {
+            $t = $tokens[$j];
+            if (is_string($t)) {
+                if ($t === '}') {
+                    $d++;
+                } elseif ($t === '{') {
+                    $d--;
+                    if ($d === 0) {
+                        $k = self::prevSig($tokens, $j);
+                        return $k >= 0 && is_array($tokens[$k]) && $tokens[$k][0] === T_DO;
+                    }
+                }
+            } elseif (is_array($t) && ($t[0] === T_CURLY_OPEN || (defined('T_DOLLAR_OPEN_CURLY_BRACES') && $t[0] === T_DOLLAR_OPEN_CURLY_BRACES))) {
+                $d++;
+            }
         }
         return false;
     }

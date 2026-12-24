@@ -36,15 +36,17 @@ trait VmDeclTrait
             $byRef = false;
         }
         $name = $c->expectText(T_STRING);
+        $fkey = $this->functionFuncKey($name);
         // 进入函数作用域：登记静态局部变量收集表，供变量读写路由到共享帧槽位
-        $this->curScopeId = $name;
+        $this->curScopeId = $fkey;
         $this->curStatic = [];
         $this->curReturnsRef = $byRef;
+        $this->funcNames[$fkey] = true;
         if ($byRef) {
-            $this->funcRef[$name] = true;
+            $this->funcRef[$fkey] = true;
         }
         // 本函数异常表引用 + 异常控制栈复位（每个函数/方法是独立控制流边界）
-        $this->bindSeg("f\x00" . $name);
+        $this->bindSeg("f\x00" . $fkey);
         $this->tryStack = [];
         $this->inFinally = false;
         $c->expect('(');
@@ -71,12 +73,22 @@ trait VmDeclTrait
         $this->emitStaticPreamble($body, $code);
         $this->compileBlock($body, $code);
         // 函数作用域收尾：校验并回填本函数全部 goto
-        $this->resolveGotos($code, $this->funcET[$name] ?? []);
+        $this->resolveGotos($code, $this->funcET[$fkey] ?? []);
         $this->labelTab = $savedLabels;
         $this->pendingGotos = $savedGotos;
-        $this->funcs[$name] = $code;
+        $this->funcs[$fkey] = $code;
         // 登记参数规格（默认值段），供运行期调用方补齐缺失实参
-        $this->funcParams[$name] = $this->paramSpecs($params);
+        $pspec = $this->paramSpecs($params);
+        $this->funcParams[$fkey] = $pspec;
+        // 块内嵌套函数（预扫描按短名登记 funcNames 兼容前向引用）：同步短名别名
+        if ($fkey !== $name && isset($this->funcNames[$name]) && !isset($this->funcs[$name])) {
+            $this->funcs[$name] = $code;
+            $this->funcParams[$name] = $pspec;
+            $this->funcET[$name] = $this->funcET[$fkey] ?? [];
+            if (isset($this->funcRef[$fkey])) {
+                $this->funcRef[$name] = true;
+            }
+        }
         // 离开函数作用域：复位，避免串到后续函数/主作用域
         $this->curScopeId = '';
         $this->curStatic = [];
@@ -111,9 +123,12 @@ trait VmDeclTrait
                 $c->next(); // 消费 '{'（untilMatchBrace 契约：'{' 由调用方消费）
                 $iinner = $c->untilMatchBrace();
                 $prevClass = $this->curClass;
+                $prevEvalScope = $this->curEvalScopeClass;
                 $this->curClass = $iname;
+                $this->curEvalScopeClass = null;
                 [, , $iconsts] = $this->compileMembers($iinner, $iname);
                 $this->curClass = $prevClass;
+                $this->curEvalScopeClass = $prevEvalScope;
                 $this->classes[$iname] = ['props' => [], 'methods' => [], 'consts' => $iconsts];
             }
             return;
@@ -127,7 +142,25 @@ trait VmDeclTrait
             }
             $c->expect('{');
             $tinner = $c->untilMatchBrace();
+            // 与类/接口一致：编译 trait 成员期间必须设置 curClass，否则方法体内的
+            // self:: / static:: 会因"不在类上下文中"抛 VmUnsupported 导致整文件回退。
+            $prevClass = $this->curClass;
+            $prevEvalScope = $this->curEvalScopeClass;
+            $prevInTrait = $this->inTraitMember;
+            $this->curClass = $tname;
+            $this->inTraitMember = true;
+            // trait 方法被组合进使用方类后才执行，eval 作用域在运行期由 $this 的实际类决定，
+            // 不能绑定到 trait 名本身（PHP 不允许把 trait 作为闭包类作用域）。
+            $this->curEvalScopeClass = null;
             [$tprops, $tmethods, $tconsts, $tstatics, $troots] = $this->compileMembers($tinner, $tname);
+            $this->curClass = $prevClass;
+            $this->inTraitMember = $prevInTrait;
+            $this->curEvalScopeClass = $prevEvalScope;
+            // 同时登记到 classes（仅作方法段/常量/参数规格的索引载体）：
+            // ClassPreservingVm 会为纯 trait 文件生成真实 PHP trait 桩，桩方法委托
+            // __awa_vmmethod 时按 prog.classes[短名].methods[方法] 取字节码段执行。
+            // VM 自身对 trait 的普通 use 仍读 traits[$tname]，行为不变。
+            $this->classes[$tname] = ['props' => [], 'methods' => $tmethods, 'consts' => $tconsts];
             $this->traits[$tname] = [
                 'props'   => $tprops,
                 'methods' => $tmethods,
@@ -188,7 +221,10 @@ trait VmDeclTrait
         $inner = $c->untilMatchBrace();
 
         $prevClass = $this->curClass;
+        $prevEvalScope = $this->curEvalScopeClass;
         $this->curClass = $name;
+        $this->curEvalScopeClass = $this->preservedClassMap[$name]
+            ?? ($this->curNs !== '' ? $this->curNs . '\\' . $name : $name);
         // 类表占位必须先于 compileMembers 登记：成员体内的 self::/static:: 解析
         // （parseStaticMember / tryParseStaticPropLvalue）以 isset(classes[...]) 判定
         // "是否 VM 类"，此时类体还没编译完——不占位会把 self::$x 误判为原生类静态
@@ -213,6 +249,7 @@ trait VmDeclTrait
         // 可引用 self::CONST 等类常量。
         $this->emitStaticInit($name, $statics);
         $this->curClass = $prevClass;
+        $this->curEvalScopeClass = $prevEvalScope;
     }
 
     /**
@@ -346,6 +383,11 @@ trait VmDeclTrait
         foreach ($members as $m) {
             $sig = $this->firstSig($m);
             if ($sig === T_USE) {
+                // CPV 模式：真实类/trait 桩原样保留 use 与适配块，由 PHP 原生处理；
+                // 外部 trait 在其它文件声明，不要求在同一 VM 编译单元先出现。
+                if ($this->allowExternalTraits) {
+                    continue;
+                }
                 // use TraitName[, Other]; / use A, B { 规则; ... }; —— 复制 trait 成员
                 // （类自身成员优先）+ 适配块冲突消解 / 别名注册
                 [$names, $rules] = $this->parseUseTrait($m);
@@ -506,10 +548,10 @@ trait VmDeclTrait
                     }
                     $pc = new Cursor($part);
                     $pc->skipWs();
-                    if (!$pc->is(T_STRING)) {
-                        continue;
+                    if (!$this->isConstNameToken($pc->peek())) {
+                        throw new VmUnsupported('类常量名不是合法标识符');
                     }
-                    $cname = $pc->expectText(T_STRING);
+                    $cname = (string) $pc->next()[1];
                     $pc->skipWs();
                     if (!$pc->is('=')) {
                         continue;
@@ -1044,8 +1086,12 @@ trait VmDeclTrait
         // 调用点 $r = &$o->m() 的引用绑定暂不支持，走语句级回退）。
         // 同 compileFunction：先 skipWs() 再判定（peek 含空白）。
         $c->skipWs();
+        $prevReturnsRef = $this->curReturnsRef;
         if ($this->isAmpNotFollowedByVar($c->peek()) || $c->is('&')) {
             $c->next();
+            $this->curReturnsRef = true;
+        } else {
+            $this->curReturnsRef = false;
         }
         $name = $c->expectText(T_STRING);
         $c->expect('(');
@@ -1087,7 +1133,11 @@ trait VmDeclTrait
         }
         // 预扫描并预绑定静态局部变量（详见 emitStaticPreamble），须在 compileBlock 之前
         $this->emitStaticPreamble($body, $code);
-        $this->compileBlock($body, $code);
+        try {
+            $this->compileBlock($body, $code);
+        } finally {
+            $this->curReturnsRef = $prevReturnsRef;
+        }
         // 方法作用域收尾：校验并回填本方法全部 goto
         // （curSegET 此刻正指向本方法异常表引用）
         $this->resolveGotos($code, $this->curSegET);

@@ -37,6 +37,48 @@ final class IncludeResolver
     private string $mainReal = '';
     /** @var array<int,string> 构建期告警（路径不存在等） */
     private array $warnings = [];
+    /**
+     * CPV（类保留）模式下：声明了 class/interface/trait 的目标文件不做字节码内嵌，
+     * 改走 INCLUDE_RT 原生包含。否则目标文件的真实类/trait 桩永远不会被 require，
+     * 主文件真实桩里的 `use SomeTrait` / 继承会在运行期报 "Trait/Class not found"。
+     */
+    private bool $nativeTypeIncludes = false;
+    /** @var array<string,bool> */
+    private array $typeDeclCache = [];
+
+    public function setNativeTypeIncludes(bool $on): void
+    {
+        $this->nativeTypeIncludes = $on;
+    }
+
+    /** 目标文件顶层是否声明了具名 class / interface / trait（排除 Foo::class 与匿名类） */
+    private function declaresTypes(string $path): bool
+    {
+        $rp = realpath($path) ?: $path;
+        if (isset($this->typeDeclCache[$rp])) {
+            return $this->typeDeclCache[$rp];
+        }
+        $code = (string) @file_get_contents($rp);
+        $toks = Parser::tokenize($code);
+        $n = count($toks);
+        $found = false;
+        for ($i = 0; $i < $n; $i++) {
+            $t = $toks[$i];
+            if (!is_array($t) || !in_array($t[0], [T_CLASS, T_INTERFACE, T_TRAIT], true)) {
+                continue;
+            }
+            $prev = $this->prevSig($toks, $i);
+            if (is_array($prev) && $prev[0] === T_DOUBLE_COLON) {
+                continue;   // Foo::class
+            }
+            $next = $this->nextSig($toks, $i + 1);
+            if (is_array($next) && $next[0] === T_STRING) {
+                $found = true;
+                break;
+            }
+        }
+        return $this->typeDeclCache[$rp] = $found;
+    }
 
     /** 登记主文件（循环包含检测用：被包含文件再 include 主文件 = 已包含过） */
     public function setMainFile(string $path): void
@@ -93,6 +135,11 @@ final class IncludeResolver
                 $entry['path'] = $static;
                 $abs = $this->resolvePath($static, $baseDir);
                 if (is_file($abs)) {
+                    if ($this->nativeTypeIncludes && $this->declaresTypes($abs)) {
+                        // 保留 embed=null，交由 VmStmtTrait 发射 INCLUDE_RT 原生包含
+                        $plan[] = $entry;
+                        continue;
+                    }
                     $id = $this->embedFile($abs);
                     if ($id !== null) {
                         $entry['embed'] = $id;

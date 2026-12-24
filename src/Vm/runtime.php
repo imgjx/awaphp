@@ -414,7 +414,9 @@ function __VMRUN__($__P)
         if (is_string($cb) && !isset($__P['funcs'][$cb])) {
             $__sn = ltrim($cb,'\\');
             $__sp2 = strrpos($__sn,'\\');
-            if ($__sp2 !== false) {
+            if (isset($__P['funcs'][$__sn])) {
+                $cb = $__sn;
+            } elseif ($__sp2 !== false) {
                 $__short = substr($__sn,$__sp2+1);
                 if (isset($__P['funcs'][$__short])) { $cb = $__short; }
             }
@@ -570,6 +572,7 @@ function __VMRUN__($__P)
     // 且不再经过共享本地变量中转——否则两次调用的桥接槽会经同一变量并入
     // 同一引用集，导致 $a=&g();$b=&g() 后 $a/$b 共享存储。
     $__callFunc = function($name,$args,&$__cv=null,$rrDst=null) use (&$__exec,$__P,&$__code,$__vmcb,&$__pad,$__bindArgs){
+        if (is_string($name) && !isset($__P['funcs'][$name])) { $name = ltrim($name, '\\'); }
         if (isset($__P['funcs'][$name])) {
             $spec = $__P['funcParams'][$name] ?? [];
             [$args,$refs] = $__bindArgs($args,$spec,$__cv);
@@ -620,6 +623,12 @@ function __VMRUN__($__P)
     $__callFn = function($idx,$args,$__frm=null) use ($__P,$__vmcb,$__META,&$__calledCls){
         $nt = $__P['natTbl'] ?? [];
         $name = is_int($idx) && isset($nt[$idx]) ? (string)$nt[$idx] : (string)$idx;
+        // 命名空间非限定原生调用编译为 Ns\fn：命名空间函数不存在时回退全局同名函数
+        if ($name !== '' && $name[0] === '\\') { $name = substr($name, 1); }
+        if ($name !== '' && strpos($name, '\\') !== false && strpos($name, '::') === false
+            && !function_exists($name) && function_exists(substr($name, strrpos($name, '\\') + 1))) {
+            $name = substr($name, strrpos($name, '\\') + 1);
+        }
         // VM 类是 stdClass + META 代理：反射类名的内建函数须经 META 还原真实类名，
         // 否则 get_class/get_parent_class 对外暴露 stdClass（语义错误）。
         if ($name === 'get_class' && isset($args[0]) && is_object($args[0])
@@ -718,11 +727,26 @@ function __VMRUN__($__P)
             }
         }
         if (is_object($obj) && (method_exists($obj,$m) || method_exists($obj,'__call'))) {
-            // 原生对象方法：同样展平/去标记（同 $__callFunc 原生路径）。
-            // by-ref 形参不可传字面量 null，须经局部变量中转。
-            $__ncv = null;
-            [$args,] = $__bindArgs($args, null, $__ncv);
-            return call_user_func_array([$obj,$m],$args);
+            // 原生对象方法：by-ref 实参必须把 __vmref__ 句柄绑成调用方帧槽引用，
+            // 否则 ReflectionMethod/invokeArgs 报 "must be passed by reference"。
+            $__ncv = $args;
+            if ($__cv === null) { $__cv = []; }
+            $__fargs = [];
+            foreach ($args as $__ai => $__av) {
+                if (is_array($__av) && ($__av[0] ?? '') === '__vmref__') {
+                    $__fargs[$__ai] = &$__cv[(string)$__av[1]];
+                } else {
+                    $__fargs[$__ai] = $__av;
+                }
+            }
+            if (method_exists($obj,$m)) {
+                $__rm = new \ReflectionMethod($obj,$m);
+                $__rm->setAccessible(true);
+                return $__rm->isStatic() ? $__rm->invokeArgs(null,$__fargs) : $__rm->invokeArgs($obj,$__fargs);
+            }
+            $__rm = new \ReflectionMethod($obj,'__call');
+            $__rm->setAccessible(true);
+            return $__rm->invokeArgs($obj,[$m,$__fargs]);
         }
         return null;
     };
@@ -790,8 +814,16 @@ function __VMRUN__($__P)
                 if (!array_key_exists($k,$v)) { $found = false; return null; }
                 $v = $v[$k];
             } elseif (is_object($v)) {
-                if (!isset($v->$k)) { $found = false; return null; }
-                $v = $v->$k;
+                static $__pgic = [];
+                $__pgc = get_class($v);
+                if (!isset($__pgic[$__pgc])) {
+                    $__pgic[$__pgc] = (new \ReflectionClass($__pgc))->isInternal()
+                        ? (static function ($o, $k) { return isset($o->$k) ? [1, $o->$k] : null; })
+                        : \Closure::bind(static function ($o, $k) { return isset($o->$k) ? [1, $o->$k] : null; }, null, $__pgc);
+                }
+                $__pgv = ($__pgic[$__pgc])($v, $k);
+                if ($__pgv === null) { $found = false; return null; }
+                $v = $__pgv[1];
             } elseif (is_string($v)) {
                 // isset($s[$i]) / empty($s[$i])：字符串偏移也走键路径（否则恒为 false）
                 if (!is_int($k) && !(is_string($k) && preg_match('/^-?\d+$/',$k))) { $found = false; return null; }
@@ -1293,47 +1325,70 @@ $__mcPeek=function()use(&$__stack,&$__mcFlags,&$__mcDec,&$__mcPlain){$__c=count(
                     $__mcPush($__instanceof($__mcPop(), $__cls));
                     break;
                 case $LSB_BIND:
-                    // static::$p：按 called class 解析声明该属性的类（沿继承链向上
-                    // 找已初始化槽位——无默认值的静态属性也已在预导段建槽），把别名
-                    // 帧槽 "\x01lsb:prop" 绑为该共享帧槽位的引用；后续 PUSH_V/POP_V/
-                    // INDEX_SET 全部走编译期常量别名，避开运行期类名。
+                    // static::$p：纯 VM 伪对象走 $GFRAME 共享槽；真实类对象（CPV 委托
+                    // 或外部真实类）直接绑定真实类的 static::$prop 引用。
                     $__c = ($__calledCls !== []) ? $__calledCls[count($__calledCls)-1] : '';
-                    $__mn = "\x01sp:" . $__c . ":" . $__ins[1];
+                    if ($__c === '') { $__c = (string)($__vars["\x01calledcls"] ?? (is_object($__this) ? get_class($__this) : '')); }
+                    $__pnm = (string)$__ins[1];
+                    if ($__c !== '' && (!is_object($__this) || get_class($__this) !== 'stdClass') && class_exists($__c)) {
+                        static $__lsbrfc = [];
+                        $__rk = $__c . '::' . $__pnm;
+                        if (!isset($__lsbrfc[$__rk])) { $__lsbrfc[$__rk] = \Closure::bind(function &() use ($__pnm) { return static::$$__pnm; }, null, $__c); }
+                        $__lsrf = $__lsbrfc[$__rk];
+                        $__vars["\x01lsb:" . $__pnm] = &$__lsrf();
+                        break;
+                    }
+                    $__mn = "\x01sp:" . $__c . ":" . $__pnm;
                     $__g = 0;
                     while (!array_key_exists($__mn, $__GFRAME) && $__g++ < 64) {
                         $__nx = $__P['classParents'][$__c] ?? null;
                         if (!is_string($__nx) || $__nx === '') { break; }
-                        $__c = $__nx; $__mn = "\x01sp:" . $__c . ":" . $__ins[1];
+                        $__c = $__nx; $__mn = "\x01sp:" . $__c . ":" . $__pnm;
                     }
                     if (!array_key_exists($__mn, $__GFRAME)) { $__GFRAME[$__mn] = null; }
-                    $__vars["\x01lsb:" . $__ins[1]] = &$__GFRAME[$__mn];
+                    $__vars["\x01lsb:" . $__pnm] = &$__GFRAME[$__mn];
                     break;
                 case $LSB_CLASS:
-                    // static::class：压入当前 called 类名（PHP: 运行期实际类）
-                    $__mcPush(($__calledCls !== []) ? $__calledCls[count($__calledCls)-1] : '');
+                    $__mcPush(($__calledCls !== []) ? $__calledCls[count($__calledCls)-1] : (string)($__vars["\x01calledcls"] ?? (is_object($__this) ? get_class($__this) : '')));
                     break;
                 case $SPROP:
                     // 类常量 / 静态属性：C::CONST 或 C::$p
                     $__cls = $__ins[1]; $__p = $__ins[2];
                     // static::CONST：LSB 标记 → 按 called class 解析（实测 PHP 对
                     // 常量同样做延迟静态绑定；self::/parent:: 则编译期解析）。
-                    if (is_string($__cls) && strncmp($__cls, "\x00lsb:", 5) === 0) {
-                        $__cls = ($__calledCls !== []) ? $__calledCls[count($__calledCls)-1] : substr($__cls, 5);
+                    if (is_string($__cls) && strncmp($__cls, "\x00tself:", 7) === 0) {
+                        $__cls = (string)($__vars["\x01selfcls"] ?? (is_object($__this) ? get_class($__this) : substr($__cls, 7)));
+                    } elseif (is_string($__cls) && strncmp($__cls, "\x00tpar:", 6) === 0) {
+                        $__bsc = (string)($__vars["\x01selfcls"] ?? (is_object($__this) ? get_class($__this) : substr($__cls, 6)));
+                        $__pcl = (class_exists($__bsc) || interface_exists($__bsc)) ? get_parent_class($__bsc) : false;
+                        $__cls = $__pcl ?: substr($__cls, 6);
+                    } elseif (is_string($__cls) && strncmp($__cls, "\x00lsb:", 5) === 0) {
+                        $__cls = ($__calledCls !== []) ? $__calledCls[count($__calledCls)-1] : (string)($__vars["\x01calledcls"] ?? (is_object($__this) ? get_class($__this) : substr($__cls, 5)));
+                    }
+                    $__ck = $__cls;
+                    if (!isset($__P['classes'][$__ck]) && is_string($__ck) && strpos($__ck, '\\') !== false) {
+                        $__ks = substr($__ck, strrpos($__ck, '\\') + 1);
+                        if (isset($__P['classes'][$__ks])) { $__ck = $__ks; }
                     }
                     // VM 类常量（含 implements/extends 继承链，PHP 继承语义）
-                    $__co = $__constOwner($__cls, $__p);
+                    $__co = $__constOwner($__ck, $__p);
                     if ($__co !== null) {
                         // VM 类的类常量：值段惰性求值
                         $__cs = $__P['classes'][$__co]['consts'][$__p];
                         $__ev = [];
                         $__mcPush(($__cs === null) ? null : $__exec($__code($__cs), $__ev, null, [], null));
+                    } elseif (is_string($__cls) && (class_exists($__cls) || interface_exists($__cls) || trait_exists($__cls))) {
+                        $__rp = new \ReflectionClass($__cls);
+                        if ($__rp->hasConstant($__p)) {
+                            $__rc = $__rp->getReflectionConstant($__p);
+                            $__mcPush($__rc ? $__rc->getValue() : constant($__cls . '::' . $__p));
+                        } else {
+                            $__props = $__rp->getStaticProperties();
+                            $__pn = ltrim((string)$__p, '$');
+                            $__mcPush(array_key_exists($__pn, $__props) ? $__props[$__pn] : null);
+                        }
                     } elseif (defined($__cls . '::' . $__p)) {
                         $__mcPush(constant($__cls . '::' . $__p));
-                    } elseif (is_string($__cls) && class_exists($__cls)) {
-                        $__rp = new \ReflectionClass($__cls);
-                        $__props = $__rp->getStaticProperties();
-                        $__pn = ltrim((string)$__p, '$');
-                        $__mcPush(array_key_exists($__pn, $__props) ? $__props[$__pn] : null);
                     } else {
                         $__mcPush(null);
                     }
@@ -1353,17 +1408,37 @@ $__mcPeek=function()use(&$__stack,&$__mcFlags,&$__mcDec,&$__mcPlain){$__c=count(
                         }
                         if ($__nk === 0) { unset($__vars[$__ins[1]]); }
                         else {
-                            $__ref = &$__vars[$__ins[1]]; $__ok = true;
+                            $__ref = &$__vars[$__ins[1]];
+                            $__ok = true;
+                            static $__urfc = [], $__uuc = [];
                             for ($i=0;$i<$__nk-1;$i++) {
                                 $__k = $__keys[$i];
                                 if (is_array($__ref) && isset($__ref[$__k])) { $__ref = &$__ref[$__k]; }
-                                elseif (is_object($__ref)) { $__ref = &$__ref->$__k; }
+                                elseif (is_object($__ref)) {
+                                    $__uc = get_class($__ref);
+                                    if (!isset($__urfc[$__uc])) {
+                                        $__urfc[$__uc] = (new \ReflectionClass($__uc))->isInternal()
+                                            ? null
+                                            : \Closure::bind(function &($__po, $__pk) { return $__po->$__pk; }, null, $__uc);
+                                    }
+                                    if ($__urfc[$__uc] === null) { $__ref = &$__ref->$__k; }
+                                    else { $__urf = $__urfc[$__uc]; $__ref = &$__urf($__ref, $__k); }
+                                }
                                 else { $__ok = false; break; }
                             }
                             if ($__ok) {
                                 $__lk = $__keys[$__nk-1];
                                 if (is_array($__ref)) { unset($__ref[$__lk]); }
-                                elseif (is_object($__ref)) { unset($__ref->$__lk); }
+                                elseif (is_object($__ref)) {
+                                    $__uc2 = get_class($__ref);
+                                    if (!isset($__uuc[$__uc2])) {
+                                        $__uuc[$__uc2] = (new \ReflectionClass($__uc2))->isInternal()
+                                            ? null
+                                            : \Closure::bind(function ($__po, $__pk) { unset($__po->$__pk); }, null, $__uc2);
+                                    }
+                                    if ($__uuc[$__uc2] === null) { unset($__ref->$__lk); }
+                                    else { $__ufn = $__uuc[$__uc2]; $__ufn($__ref, $__lk); }
+                                }
                             }
                         }
                         break;
@@ -1441,19 +1516,33 @@ $__mcPeek=function()use(&$__stack,&$__mcFlags,&$__mcDec,&$__mcPlain){$__c=count(
                     // 再别名为临时槽的元素（PHP 引用传递保证最终指向真实元素）。
                     $__dn = $__ins[1]; $__bn = $__ins[2];
                     $__k = $__mcPop();
-                    if (!array_key_exists($__bn, $__vars) || !is_array($__vars[$__bn])) {
-                        $__vars[$__bn] = []; // PHP 自动补全数组（访问 null 上的偏移量）
+                    if (!array_key_exists($__bn, $__vars) || $__vars[$__bn] === null) {
+                        $__vars[$__bn] = []; // null/未定义基值自动补全数组（PHP 自动 vivify）
                     }
-                    if (!array_key_exists($__k, $__vars[$__bn])) { $__vars[$__bn][$__k] = null; }
-                    $__vars[$__dn] = &$__vars[$__bn][$__k];
+                    if (is_array($__vars[$__bn])) {
+                        if (!array_key_exists($__k, $__vars[$__bn])) { $__vars[$__bn][$__k] = null; }
+                        $__vars[$__dn] = &$__vars[$__bn][$__k];
+                    } else {
+                        // 字符串等非数组基值（投机引用实参碰到字符串下标 $s[0]）：不改原变量，复制元素值
+                        $__tv = $__vars[$__bn];
+                        $__vars[$__dn] = is_string($__tv) ? (string) ($__tv[$__k] ?? '') : null;
+                    }
                     break;
                 case $MAKE_REF_PROP:
                     // 引用赋值（对象属性）：$b = &$this->p —— 对象弹栈，别名到属性。
                     $__dn = $__ins[1]; $__pn = $__ins[2];
                     $__o = $__mcPop();
                     if (!is_object($__o)) { break; }
-                    if (!isset($__o->$__pn)) { $__o->$__pn = null; }
-                    $__vars[$__dn] = &$__o->$__pn;
+                    static $__pmrc = [];
+                    $__pmc = get_class($__o);
+                    if (!isset($__pmrc[$__pmc])) {
+                        $__pmrc[$__pmc] = (new \ReflectionClass($__pmc))->isInternal() ? 1 : \Closure::bind(function &($__po, $__pk) {
+                            if (!\property_exists($__po, $__pk)) { $__po->$__pk = null; }
+                            return $__po->$__pk;
+                        }, null, $__pmc);
+                    }
+                    if ($__pmrc[$__pmc] === 1) { $__vars[$__dn] = &$__o->$__pn; }
+                    else { $__pmf = $__pmrc[$__pmc]; $__vars[$__dn] = &$__pmf($__o, $__pn); }
                     break;
                 case $MAKE_REF_APPEND:
                     // 引用赋值（追加元素）：$b = &$a[] —— 追加一个 null 元素并别名到它
@@ -1542,8 +1631,12 @@ $__mcPeek=function()use(&$__stack,&$__mcFlags,&$__mcDec,&$__mcPlain){$__c=count(
                     define($__ins[1], $v);
                     break;
                 case $CONST_FETCH:
-                    // 引用本文件 const 声明的常量：运行期查表
-                    $__mcPush(defined($__ins[1]) ? constant($__ins[1]) : null);
+                    if ($__ins[1] === '__awa_rt_file_magic__' || $__ins[1] === '__awa_rt_dir_magic__') {
+                        $__rtf = preg_replace('/\(\d+\) : eval\(\)\'d code.*$/s', '', __FILE__);
+                        $__mcPush($__ins[1] === '__awa_rt_file_magic__' ? $__rtf : dirname($__rtf));
+                    } else {
+                        $__mcPush(defined($__ins[1]) ? constant($__ins[1]) : null);
+                    }
                     break;
                 case $INCLUDE_EMBED:
                     // include（构建期内嵌）：嵌入段与当前帧【共享变量表】（PHP 包含作用域语义）。
@@ -1556,38 +1649,40 @@ $__mcPeek=function()use(&$__stack,&$__mcFlags,&$__mcDec,&$__mcPlain){$__c=count(
                         $__mcPush($__exec($__P['embeds'][$__e] ?? [], $__vars, $__this, [], null, $__isG, $__P['embedET'][$__e] ?? null));
                     }
                     break;
-                case $INCLUDE_RT:
-                    // include（运行期真实包含）：路径弹栈；flags bit0=once bit1=require bit2=@抑制。
-                    // 经"帧变量表 ⇄ 真实局部变量"双向桥接保住作用域：先把帧变量导出为
-                    // 真实局部变量（被包含文件可见），快照后真实 include/require，再把
-                    // 新增/被修改的变量差分捕获回帧表（get_defined_vars 键名无 $ 前缀）。
+                case $INCLUDE_RT: {
                     $__fl = $__ins[1];
                     $__ipth = (string)$__mcPop();
                     $__rp = realpath($__ipth);
                     if ($__rp === false && !empty($__P['srcBase'])) {
-                        $__cand = rtrim((string)$__P['srcBase'],'/\\') . '/' . $__ipth;
-                        if (is_file($__cand)) { $__ipth = $__cand; $__rp = realpath($__cand); }
+                        $__cand = rtrim((string)$__P['srcBase'], '/\\') . '/' . $__ipth;
+                        if (is_file($__cand)) { $__ipth = $__cand; }
                     }
-                    $__k = 'r' . ($__rp !== false ? $__rp : $__ipth);
-                    if (($__fl & 1) && isset($__INCTRACK[$__k])) {
-                        $__mcPush(true);
-                    } else {
-                        $__INCTRACK[$__k] = true;
-                        foreach ($__vars as $__ikey => $__ival) {
-                            if ($__ikey === '$GLOBALS' || $__ikey === '$this') { continue; }
-                            $__inm = substr($__ikey, 1);
-                            $$__inm = $__ival;
+                    $__iret = true;
+                    $__eobj = is_object($__this) ? $__this : null;
+                    $__brg = function () use ($__fl, $__ipth, &$__vars, &$__iret) {
+                        foreach ($__vars as $___IKEY___ => $___IVAL___) {
+                            if (!is_string($___IKEY___) || $___IKEY___ === '' || $___IKEY___[0] !== '$' || $___IKEY___ === '$GLOBALS' || $___IKEY___ === '$this') { continue; }
+                            $___INM___ = substr($___IKEY___, 1);
+                            $$___INM___ = &$__vars[$___IKEY___];
                         }
-                        $__isnap = get_defined_vars();
-                        $__iret = ($__fl & 2) ? @require $__ipth : ((($__fl & 4) ? @include $__ipth : include $__ipth));
-                        foreach (get_defined_vars() as $__ikey => $__ival) {
-                            if ($__ikey === 'this' || !array_key_exists($__ikey, $__isnap) || $__isnap[$__ikey] !== $__ival) {
-                                $__vars['$' . $__ikey] = $__ival;
-                            }
+                        $___ISNAP___ = array_fill_keys(array_keys(get_defined_vars()), true);
+                        if (($__fl & 1) !== 0) {
+                            if (($__fl & 2) !== 0) { $__iret = (($__fl & 4) !== 0) ? @require_once $__ipth : require_once $__ipth; }
+                            else { $__iret = (($__fl & 4) !== 0) ? @include_once $__ipth : include_once $__ipth; }
+                        } else {
+                            if (($__fl & 2) !== 0) { $__iret = (($__fl & 4) !== 0) ? @require $__ipth : require $__ipth; }
+                            else { $__iret = (($__fl & 4) !== 0) ? @include $__ipth : include $__ipth; }
                         }
-                        $__mcPush($__iret);
-                    }
+                        foreach (get_defined_vars() as $___IKEY___ => $___IVAL___) {
+                            if (isset($___ISNAP___[$___IKEY___]) || $___IKEY___ === 'this') { continue; }
+                            $__vars['$' . $___IKEY___] = &$$___IKEY___;
+                        }
+                    };
+                    $__brg = Closure::bind($__brg, $__eobj, null);
+                    $__brg();
+                    $__mcPush($__iret);
                     break;
+                }
                 case $HALT:
                     $__retSet = true; $__ret = null; break 2;
                 case $EVAL_STMT:
@@ -1599,46 +1694,32 @@ $__mcPeek=function()use(&$__stack,&$__mcFlags,&$__mcDec,&$__mcPlain){$__c=count(
                     // diff 只处理 eval 新建的变量（帧槽原本不存在）：帧槽绑定到
                     // 该局部变量的引用（后续 POP_V 赋值沿引用写穿）；已导出帧槽
                     // 的写已穿透，diff 若再写回反而会掐断引用链，故跳过。
+                    // 栈顶为源码串，栈顶下一项为类作用域 FQCN（或 null，由编译器固定压入）。
+                    // 绑定 Closure::bind($fn, $eobj, $scopeFqcn)：self 解析到 $scopeFqcn，
+                    // static 仍解析到 $eobj 的实际类（原生 late static binding 语义）。
                     $__es = $__mcPop();
+                    $__escope = $__mcPop();
                     $__eobj = (isset($__vars['$this']) && is_object($__vars['$this'])) ? $__vars['$this'] : null;
-                    if ($__eobj !== null) {
-                        // 类方法内的回退：eval 必须继承对象上下文（裸 eval 报
-                        // "Using $this when not in object context"）。PHP 禁止
-                        // eval 内重写 $this，但闭包绑定的对象上下文可被 eval
-                        // 继承——用 Closure::bind 把桥接逻辑绑定到当前对象后
-                        // 执行（VM 类运行期为 stdClass，内部类不可作 bind 的
-                        // 作用域参数，故用两参形式；作用域仅影响 private 访问，
-                        // VM 类属性均为动态公有属性，不受影响）。帧变量表以
-                        // use 引用捕获（闭包内导出/写回直达外层帧表）。
-                        Closure::bind(function () use ($__es, &$__vars) {
-                            foreach ($__vars as $__ikey => $__ival) {
-                                if ($__ikey === '$GLOBALS' || $__ikey === '$this') { continue; }
-                                $__inm = substr($__ikey, 1);
-                                $$__inm = &$__vars[$__ikey];
-                            }
-                            $__isnap = get_defined_vars();
-                            eval($__es);
-                            foreach (get_defined_vars() as $__ikey => $__ival) {
-                                // this 由绑定继承；es/isnap 为桥接内部名
-                                if ($__ikey === 'this' || $__ikey === '__es' || $__ikey === '__isnap') { continue; }
-                                if (array_key_exists($__ikey, $__isnap)) { continue; } // 已穿透
-                                $__vars['$' . $__ikey] = &$$__ikey;
-                            }
-                        }, $__eobj)();
-                        break;
-                    }
-                    foreach ($__vars as $__ikey => $__ival) {
-                        if ($__ikey === '$GLOBALS' || $__ikey === '$this') { continue; }
-                        $__inm = substr($__ikey, 1);
-                        $$__inm = &$__vars[$__ikey];
-                    }
-                    $__isnap = get_defined_vars();
-                    eval($__es);
-                    foreach (get_defined_vars() as $__ikey => $__ival) {
-                        if ($__ikey === 'this' || $__ikey === '__es' || $__ikey === '__isnap') { continue; }
-                        if (array_key_exists($__ikey, $__isnap)) { continue; } // 已穿透
-                        $__vars['$' . $__ikey] = &$$__ikey;
-                    }
+                    $__esccls = (is_string($__escope) && $__escope !== '' && class_exists($__escope)) ? $__escope : null;
+                    // trait 方法编译时压入的作用域为 null（trait 本身不能作为闭包类作用域），
+                    // 必须回退到运行期 $this 的真实类作用域；否则 Closure::bind(..., null) 会把
+                    // eval 作用域置空，导致私有属性写如 $this->cache[...] 报 Cannot access private property。
+                    if ($__esccls === null && is_object($__eobj)) { $__esccls = get_class($__eobj); }
+                    Closure::bind(function () use ($__es, &$__vars) {
+                        foreach ($__vars as $__ikey => $__ival) {
+                            if (!is_string($__ikey) || $__ikey === '' || $__ikey[0] !== '$' || $__ikey === '$GLOBALS' || $__ikey === '$this') { continue; }
+                            $__inm = substr($__ikey, 1);
+                            $$__inm = &$__vars[$__ikey];
+                        }
+                        $__isnap = get_defined_vars();
+                        eval($__es);
+                        foreach (get_defined_vars() as $__ikey => $__ival) {
+                            // this 由绑定继承；es/isnap 为桥接内部名
+                            if ($__ikey === 'this' || $__ikey === '__es' || $__ikey === '__isnap') { continue; }
+                            if (array_key_exists($__ikey, $__isnap)) { continue; } // 已穿透
+                            $__vars['$' . $__ikey] = &$$__ikey;
+                        }
+                    }, $__eobj, $__esccls)();
                     break;
                 case $CALL_NATIVE:
                     // 原生函数间接调用：nativeIdx 索引 natTbl（静态不暴露函数名）
@@ -1677,11 +1758,15 @@ $__mcPeek=function()use(&$__stack,&$__mcFlags,&$__mcDec,&$__mcPlain){$__c=count(
                     }
                     $__pairs = array_reverse($__pairs);
                     foreach ($__pairs as $__p) {
-                        // 引用元素句柄（"k"=>&$x）：构造为真实数组元素引用
+                        // 引用元素句柄（"k"=>&$x）：构造为真实数组元素引用。
+                        // 键为 null 表示混合数组中的隐式整数键元素（如 ['a'=>1, 2, 'b'=>3]），
+                        // 必须用 $a[] 追加（走 PHP 最大整数键+1 规则），绝不能用 $a[null]（变成空串键 "" 互相覆盖）。
                         if (is_array($__p[1]) && ($__p[1][0] ?? '') === '__vmrefel__') {
                             $__rn = (string) $__p[1][1];
                             if (!array_key_exists($__rn, $__vars)) { $__vars[$__rn] = null; }
-                            $__a[$__p[0]] = &$__vars[$__rn];
+                            if ($__p[0] === null) { $__a[] = &$__vars[$__rn]; } else { $__a[$__p[0]] = &$__vars[$__rn]; }
+                        } elseif ($__p[0] === null) {
+                            $__a[] = $__p[1];
                         } else {
                             $__a[$__p[0]] = $__p[1];
                         }
@@ -1697,9 +1782,10 @@ $__mcPeek=function()use(&$__stack,&$__mcFlags,&$__mcDec,&$__mcPlain){$__c=count(
                     $__v = $__mcPop();
                     $__k = $__mcPop();
                     $__arr = $__mcPop();
-                    if (!is_array($__arr) && !is_object($__arr)) { $__arr = []; }
-                    if (is_array($__arr)) { $__arr[$__k] = $__v; }
-                    else { $__arr->$k = $__v; }
+                    if (is_string($__arr)) { $__arr[$__k] = $__v; }
+                    elseif (is_array($__arr)) { $__arr[$__k] = $__v; }
+                    elseif (is_object($__arr)) { $__arr->$__k = $__v; }
+                    else { $__arr = []; $__arr[$__k] = $__v; }
                     $__mcPush($__arr);
                     break;
                 case $COUNT:
@@ -1718,7 +1804,7 @@ $__mcPeek=function()use(&$__stack,&$__mcFlags,&$__mcDec,&$__mcPlain){$__c=count(
                     $__s = $__mcPop();
                     $__d = $__mcPop();
                     if (!is_array($__d)) { $__d = []; }
-                    if (!is_array($__s)) { $__s = [$__s]; }
+                    if (!is_array($__s) && !$__s instanceof Traversable) { throw new Error('Only arrays and Traversables can be unpacked'); }
                     foreach ($__s as $__k => $__v) {
                         if (is_int($__k)) { $__d[] = $__v; } else { $__d[$__k] = $__v; }
                     }

@@ -535,9 +535,28 @@ final class SemanticRewriter
                 continue;
             }
             if (($id === T_ECHO || $id === T_PRINT || $id === T_RETURN) && !$runtimeStmt) {
-                $runtimeStmt = true;
-                $out[] = $t;
-                continue;
+                // 关键字作类常量名 / 方法名时 token 类型同样是 T_ECHO/T_PRINT/T_RETURN
+                // （如 `const ECHO = 5;`、`$o->return(3)`）。若误判为语句开头，会把
+                // const 右侧标成运行期上下文并插入 array_sum/intdiv 等函数调用，导致
+                // `Constant expression contains invalid operations` 编译致命错误。
+                // 仅当前一有效 token 为语句边界（; { } : 开标签或文件首）才视为语句关键字。
+                $prevSig = null;
+                for ($pj = count($out) - 1; $pj >= 0; $pj--) {
+                    $pt = $out[$pj];
+                    if (Parser::isWhitespaceOrComment($pt)) {
+                        continue;
+                    }
+                    $prevSig = $pt;
+                    break;
+                }
+                $isStmtStart = $prevSig === null
+                    || (is_string($prevSig) && in_array($prevSig, [';', '{', '}', ':'], true))
+                    || (is_array($prevSig) && $prevSig[0] === T_OPEN_TAG);
+                if ($isStmtStart) {
+                    $runtimeStmt = true;
+                    $out[] = $t;
+                    continue;
+                }
             }
             // v1.3.0：`break 2;` / `continue 2;` 的层级操作数必须是【整数字面量】，
             // PHP 8 起写成表达式（含等值展开 `break(62^60);`）直接是编译期 fatal：

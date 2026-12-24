@@ -135,24 +135,36 @@ trait VmStmtTrait
             // 这类语句重抛 VmUnsupported，由壳层整文件回退到未 VM 化代码
             // （保留其它层混淆，输出正确、损失该文件的 VM 保护）。
             if ($this->hasControlEscape($origStmt)) {
+                if (getenv('OBF_VM_DEBUG')) {
+                    fwrite(STDERR, '[STMT_RETHROW:escape] ' . $e->getMessage() . ' :: ' . substr(str_replace("\n", ' ', $this->detokenize($origStmt)), 0, 2000) . "\n");
+                }
                 throw $e;
             }
-            // 类作用域引用守卫：self:: / static:: / parent:: 经 eval 兜底会直接
-            // 致命（"Cannot access self when no class scope is active"）——VM 类
-            // 本就不是真实 PHP 类，eval 里同样访问不到。这类语句重抛走整文件回退，
-            // 至少保证输出正确（曾有 self::$log[] = $m 回退后运行期致命的案例）。
-            if ($this->hasClassScopeRef($origStmt)) {
+            // 类作用域引用守卫：普通 VM 中 self:: / static:: / parent:: 经 eval 兜底
+            // 必致命（eval 无类作用域）；但 CPV 真实类桩模式下方法在真实类对象上执行，
+            // EVAL_STMT 桥接会把闭包绑定到该类真实作用域，故只需局部回退这一条语句。
+            $scopedLocalEval = $this->preservedRealSymbols && $this->curClass !== '';
+            if ($this->hasClassScopeRef($origStmt) && !$scopedLocalEval) {
+                if (getenv('OBF_VM_DEBUG')) {
+                    fwrite(STDERR, '[STMT_RETHROW:cls] ' . $e->getMessage() . ' :: ' . substr(str_replace("\n", ' ', $this->detokenize($origStmt)), 0, 2000) . "\n");
+                }
                 throw $e;
             }
-            // VM 类名引用守卫：语句文本里出现本程序声明的类名（C::$x / new C /
-            // C::m() / C::CONST …）时同理——eval 里这些类不存在，兜退即致命。
-            // 预扫描收集的全集（vmClassNames）覆盖前向引用（PHP 类声明本就被提升）。
-            if ($this->referencesVmClass($origStmt)) {
+            // VM 类名引用守卫：普通 VM 中同文件类只存在于字节码表，eval 访问即致命；
+            // CPV 模式下这些类均有真实 PHP 桩，且下方 rewriteClassRefsForEval 会把
+            // 短名补全为真实 FQCN，因此同样只需局部回退本条语句。
+            if ($this->referencesVmClass($origStmt) && !$this->preservedRealSymbols) {
+                if (getenv('OBF_VM_DEBUG')) {
+                    fwrite(STDERR, '[STMT_RETHROW:vmcls] ' . $e->getMessage() . ' :: ' . substr(str_replace("\n", ' ', $this->detokenize($origStmt)), 0, 2000) . "\n");
+                }
                 throw $e;
             }
             // 文件级回退标记：语句级 eval 亦不安全的构造（如引用返回方法调用），
             // 重抛由壳层整文件回退到未 VM 化代码。
             if ($e->fileFallback) {
+                if (getenv('OBF_VM_DEBUG')) {
+                    fwrite(STDERR, '[STMT_RETHROW:file] ' . $e->getMessage() . ' :: ' . substr(str_replace("\n", ' ', $this->detokenize($origStmt)), 0, 2000) . "\n");
+                }
                 throw $e;
             }
             if (getenv('OBF_VM_DEBUG')) {
@@ -164,7 +176,19 @@ trait VmStmtTrait
             // 按编译期同一套规则（useMap + 当前命名空间）补全为 \FQCN，eval 即可经
             // 自动加载命中原文件（class_alias 回挂原名）。本文件声明的 VM 类仍不可
             // eval（上方 referencesVmClass 已守卫重抛）。
-            $code[] = [VmOp::PUSH_C, $this->detokenize($this->rewriteClassRefsForEval($origStmt))];
+            // 栈契约（自栈底向栈顶）：[类作用域 FQCN 或 null, 语句源码串]。
+            // EVAL_STMT 先弹源码串、再弹作用域串，无需新增操作数或改动指令签名表。
+            $code[] = [VmOp::PUSH_C, $this->curEvalScopeClass];
+            $evalBody = $this->detokenize($this->rewriteClassRefsForEval($origStmt));
+            // 保留原语句的命名空间与 use / use function / use const 导入上下文：
+            // eval 代码字符串允许以 namespace X { ... } 作为首个语句执行，块内仍是
+            // 同一局部作用域（帧变量与 $this 绑定不受影响），非限定函数调用与类型
+            // 引用不再因 eval 落在全局命名空间而错位。
+            if ($this->curNs !== '' || $this->curEvalUses !== []) {
+                $nsHead = $this->curNs !== '' ? 'namespace ' . $this->curNs : 'namespace';
+                $evalBody = $nsHead . " {\n" . implode("\n", $this->curEvalUses) . "\n" . $evalBody . "\n}\n";
+            }
+            $code[] = [VmOp::PUSH_C, $evalBody];
             $code[] = [VmOp::EVAL_STMT];
         }
     }
@@ -326,7 +350,12 @@ trait VmStmtTrait
                 for ($j = $start; $j <= $end; $j++) {
                     $name .= is_array($stmt[$sig[$j]]) ? $stmt[$sig[$j]][1] : $stmt[$sig[$j]];
                 }
-                $resolved = $this->resolveClassRef($name);
+                $bare = ltrim($name, '\\');
+                if ($this->preservedRealSymbols && strpos($bare, '\\') === false && isset($this->preservedClassMap[$bare])) {
+                    $resolved = $this->preservedClassMap[$bare];
+                } else {
+                    $resolved = $this->resolveClassRef($name);
+                }
                 // 只改写「解析结果与原文不同」的引用；原样可解析的全局名（如原生
                 // Exception / 用户全局类）不动，避免误伤。
                 if ($resolved !== $name) {
@@ -563,6 +592,35 @@ trait VmStmtTrait
             }
             return;
         }
+        // 块级具名函数声明（如 `if (!function_exists('f')) { function f(...) {...} }`
+        // 守卫内的声明）：编译进 VM 函数表即可，调用点经 funcNames 走 VM CALL 并支持
+        // 引用传参；运行期无需重复 eval 声明（那样函数不在 VM 表内且丢失引用参数规格）。
+        if (is_array($t) && $t[0] === T_FUNCTION) {
+            // 定位第一个非空白/注释 token 下标（跳过前导空白）
+            $sIdx = 0;
+            foreach ($stmt as $si => $stok) {
+                if (is_array($stok) && in_array($stok[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) { $sIdx = $si + 1; continue; }
+                $sIdx = $si;
+                break;
+            }
+            $fnSlice = $this->namedFunctionSliceAt($stmt, $sIdx);
+            if ($fnSlice !== null) {
+                $savedScopeId = $this->curScopeId;
+                $savedStatic = $this->curStatic;
+                $savedRetRef = $this->curReturnsRef;
+                $savedSegSel = $this->curSegSel;
+                $savedTryStack = $this->tryStack;
+                $savedInFinally = $this->inFinally;
+                $this->compileFunction($fnSlice);
+                $this->curScopeId = $savedScopeId;
+                $this->curStatic = $savedStatic;
+                $this->curReturnsRef = $savedRetRef;
+                $this->tryStack = $savedTryStack;
+                $this->inFinally = $savedInFinally;
+                $this->bindSeg($savedSegSel);
+                return;
+            }
+        }
         // 裸块语句 `{ ... }`：PHP 里它只是语句分组，不引入新作用域（变量照旧落到
         // 同一帧）。logic 层的临时变量缠结与 state machine 的转移块都会生成这种
         // 形状，不认就整段退成 EVAL_STMT：轻则丢掉这一段的 VM 保护，重则（当块内
@@ -600,7 +658,7 @@ trait VmStmtTrait
             }
             $expr = $c->untilTerminator(';');
             if ($deferred) {
-                $this->compileExpr($expr, $code);
+                $this->compileReturnExprOrLocalEval($expr, $code);
                 $code[] = [VmOp::POP_V, "\x01retv"];
                 $code[] = [VmOp::PUSH_C, 1];
                 $code[] = [VmOp::POP_V, "\x01ctl"];
@@ -614,7 +672,7 @@ trait VmStmtTrait
                 if ($this->curReturnsRef) {
                     $this->emitReturnRefBridge($expr, $code);
                 }
-                $this->compileExpr($expr, $code);
+                $this->compileReturnExprOrLocalEval($expr, $code);
                 $code[] = [VmOp::RET];
             }
             return;
@@ -699,6 +757,12 @@ trait VmStmtTrait
             // 语句级 include（非赋值右值）：发射包含逻辑后丢弃返回值
             $c->next();
             $this->emitInclude($t[0], $c, $code);
+            // 路径表达式必须完整消费，禁止残余 token 被静默丢弃（旧实现曾把
+            // `require __DIR__ . '/a.php'` 截成只 include __DIR__）
+            $c->skipWs();
+            if (!$c->is(';') && !$c->eof() && !$this->nextIsBlockEnd($stmt)) {
+                throw new VmUnsupported('VM include 语句存在未消费的残余 token（已回退）');
+            }
             $code[] = [VmOp::DROP];
             return;
         }
@@ -885,6 +949,51 @@ trait VmStmtTrait
         $c->skipWs();
         if ($c->is(';')) {
             $c->next();
+        }
+    }
+
+    /**
+     * 编译 return 表达式：优先纯字节码；遇到局部 VmUnsupported（且不含 yield、
+     * 非 fileFallback 等必须整文件回退的形态）时，仅让【表达式求值】经 EVAL_STMT
+     * 在原生类/命名空间作用域执行并把结果写回临时帧槽，随后仍由 VM 自身发出 RET
+     * 或 finally 延后返回。避免 eval 的 return 不从外层函数返回的问题，同时把
+     * 原本整文件不透明回退（如 return $this->cache[$k] = $v）缩减为单次局部表达式回退。
+     *
+     * @param array<int,mixed> $expr
+     * @param array<int,array<int,mixed>> $code
+     */
+    private function compileReturnExprOrLocalEval(array $expr, array &$code): void
+    {
+        $mark = count($code);
+        try {
+            $this->compileExpr($expr, $code);
+            return;
+        } catch (VmUnsupported $e) {
+            array_splice($code, $mark);
+            $sig = $this->trimWs($expr);
+            if (!empty($sig) && end($sig) === ';') { array_pop($sig); }
+            $hasYield = false;
+            foreach ($sig as $tk) {
+                if (is_array($tk) && ($tk[0] === T_YIELD || $tk[0] === T_YIELD_FROM)) { $hasYield = true; break; }
+            }
+            if ($e->fileFallback || $hasYield
+                || ($this->referencesVmClass($sig) && !$this->preservedRealSymbols)
+                || ($this->hasClassScopeRef($sig) && !$this->preservedRealSymbols && $this->curEvalScopeClass === null)) {
+                throw $e;
+            }
+            if (getenv('OBF_VM_DEBUG')) {
+                fwrite(STDERR, "[EVAL_FALLBACK:return-expr] " . $e->getMessage() . "\n");
+            }
+            $slot = '$__awaRv' . ($this->tempSeq++);
+            $evalBody = $slot . ' = (' . $this->detokenize($this->rewriteClassRefsForEval($sig)) . ');';
+            if ($this->curNs !== '' || $this->curEvalUses !== []) {
+                $nsHead = $this->curNs !== '' ? 'namespace ' . $this->curNs : 'namespace';
+                $evalBody = $nsHead . " {\n" . implode("\n", $this->curEvalUses) . "\n" . $evalBody . "\n}\n";
+            }
+            $code[] = [VmOp::PUSH_C, $this->curEvalScopeClass];
+            $code[] = [VmOp::PUSH_C, $evalBody];
+            $code[] = [VmOp::EVAL_STMT];
+            $code[] = [VmOp::PUSH_V, $slot];
         }
     }
 
@@ -1132,10 +1241,12 @@ trait VmStmtTrait
     }
 
     /**
-     * 收集 include 的路径表达式 token：白名单式收集（字面串/变量/函数调用/
-     * __DIR__/__FILE__/插值串/下标/括号/连接点），遇到路径表达式不可能出现的
-     * token（三元、比较、逻辑运算、语句分隔符等）即停——兼容语句级
-     * （include 'x.php';）与表达式级（$v = include 'x.php' ?: 'd';）两种上下文。
+     * 收集 include/require 的路径表达式 token。
+     * PHP 原生中 include/require 的操作数是完整表达式（优先级高于三元与逻辑关键字，
+     * 如 `include $a . '/b.php'`、`require (__DIR__ . '/c.php')`、`include $p ?: $def`）。
+     * 因此收集到深度 0 的语句结束符（; , 或外层 ) ] ）为止，交由 compileExpr 完整
+     * 编译并自行校验残余 token；仅额外避开更低优先级的 and/or/xor 关键字与块结束标记。
+     *
      * @return array<int,mixed>
      */
     private function collectIncludePath(Cursor $c): array
@@ -1145,12 +1256,12 @@ trait VmStmtTrait
         while (!$c->eof()) {
             $t = $c->peek();
             if (is_string($t)) {
-                if ($t === '(' || $t === '[') {
+                if ($t === '(' || $t === '[' || $t === '{') {
                     $depth++;
                     $out[] = $c->next();
                     continue;
                 }
-                if ($t === ')' || $t === ']') {
+                if ($t === ')' || $t === ']' || $t === '}') {
                     if ($depth === 0) {
                         break;   // 收尾上一层上下文
                     }
@@ -1158,24 +1269,24 @@ trait VmStmtTrait
                     $out[] = $c->next();
                     continue;
                 }
-                if ($depth === 0 && ($t === ';' || $t === ',' || $t === '?')) {
+                if ($depth === 0 && ($t === ';' || $t === ',')) {
                     break;
                 }
-                if ($depth === 0 && $t === '.') {
-                    $out[] = $c->next();
-                    continue;
-                }
-                break;   // 其他字符（运算符等）不属于路径表达式
+                $out[] = $c->next();
+                continue;
             }
-            $ok = in_array($t[0], [
-                T_WHITESPACE, T_COMMENT, T_DOC_COMMENT,
-                T_CONSTANT_ENCAPSED_STRING, T_ENCAPSED_AND_WHITESPACE,
-                T_VARIABLE, T_STRING, T_DIR, T_FILE, T_LNUMBER, T_DNUMBER,
-                T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES, T_STRING_VARNAME, T_NUM_STRING,
-                T_START_HEREDOC, T_END_HEREDOC,
-            ], true);
-            if (!$ok) {
+            $id = $t[0];
+            if ($id === T_CLOSE_TAG || $id === T_OPEN_TAG) {
                 break;
+            }
+            if ($depth === 0 && in_array($id, [
+                T_LOGICAL_AND, T_LOGICAL_OR, T_LOGICAL_XOR,
+                T_ENDIF, T_ENDWHILE, T_ENDFOR, T_ENDFOREACH, T_ELSE, T_ELSEIF,
+            ], true)) {
+                break;
+            }
+            if (in_array($id, [T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES], true)) {
+                $depth++;
             }
             $out[] = $c->next();
         }

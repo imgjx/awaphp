@@ -83,6 +83,7 @@ final class ProjectBuilder
             foreach (array_keys($collectorF->collectDeclared($tokens)) as $n) {
                 $table->addFunction($n);
             }
+            $table->addFunctionSigs(SymbolTable::extractFunctionSigs($tokens));
             foreach (array_keys($collectorC->collectDeclared($tokens)) as $n) {
                 $table->addClass($n);
             }
@@ -104,6 +105,10 @@ final class ProjectBuilder
         $wlDirs = $wl['dirs'] ?? [];
         $wlFiles = $wl['files'] ?? [];
         $skip = $this->whitelistSkipSet($files, $wlDirs, $wlFiles);
+        // --whitelist-dirs 语义是「整目录原样拷贝」，除被 collect() 收集的 .php 外，
+        // 目录内的伴随非 PHP 资源（如模块链接器的 *.json 清单）也必须原样复制，
+        // 否则白名单保留的模板因缺失配套清单/资源而不可用。
+        $this->copyWhitelistedAssets($srcDir, $outDir, (array) $wlDirs);
 
         // 白名单：保留指定函数 / 类名（跨文件保持原名）
         $wlFuncs = $wl['functions'] ?? [];
@@ -304,6 +309,40 @@ final class ProjectBuilder
             }
         }
         return $skip;
+    }
+
+    /** 复制白名单目录下非 PHP 的伴随资源文件（与 PHP 文件一样保持相对路径原样拷贝）。 */
+    private function copyWhitelistedAssets(string $srcDir, string $outDir, array $wlDirs): void
+    {
+        $dirPat = [];
+        foreach ($wlDirs as $d) {
+            $d = (string) $d;
+            if ($d === '') { continue; }
+            $d = ltrim($d, '/\\');
+            $pat = '#^' . strtr(preg_quote($d, '#'), ['\*' => '[^/\\\\]*']) . '#';
+            if (str_ends_with($d, '/') || str_ends_with($d, '\\')) {
+                $pat = '#^' . strtr(preg_quote(rtrim($d, '/\\'), '#'), ['\*' => '[^/\\\\]*']) . '(/|\\\\)#';
+            }
+            $dirPat[] = $pat;
+        }
+        if ($dirPat === []) { return; }
+        $rii = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($srcDir, FilesystemIterator::SKIP_DOTS));
+        foreach ($rii as $f) {
+            if (!$f->isFile() || strtolower($f->getExtension()) === 'php') { continue; }
+            $abs = $f->getPathname();
+            if ($outDir !== '' && str_starts_with($abs, $outDir . '/')) { continue; }
+            $base = basename($abs);
+            if (str_starts_with($base, '.obf-')) { continue; }
+            $rel = ltrim(substr($abs, strlen($srcDir)), '/\\');
+            $hit = false;
+            foreach ($dirPat as $pat) {
+                if (preg_match($pat, $rel) === 1) { $hit = true; break; }
+            }
+            if (!$hit) { continue; }
+            $dest = $outDir . '/' . $rel;
+            if (!is_dir(dirname($dest))) { mkdir(dirname($dest), 0755, true); }
+            copy($abs, $dest);
+        }
     }
 
     /** @return array<string,string> rel => abs（按相对路径排序，保证可复现） */

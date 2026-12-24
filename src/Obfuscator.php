@@ -188,6 +188,8 @@ final class Obfuscator
     }
 
     private string $srcFile = '';
+    /** 原始源码顶层的静态 require_once/include_once，供 CPV 在类桩之前原生预加载 */
+    private string $originalOnceIncludes = '';
 
     /**
      * 执行完整混淆，返回最终源码字符串（对外入口）。
@@ -240,6 +242,12 @@ final class Obfuscator
         $hadInlineHtml = InlineHtml::needs($code);
         $code = InlineHtml::normalize($code);
         $this->srcHasTopReturn = TokenScan::hasTopLevelReturn($code);
+        // 在控制流平坦化/字符串编码之前捕获原始顶层一次性包含，避免 CPV 真实类桩
+        // 因 use Trait / extends 的依赖文件尚未原生 require 而报 Trait/Class not found。
+        if (!class_exists(ClassPreservingVm::class, false)) {
+            require_once __DIR__ . '/Vm/ClassPreservingVm.php';
+        }
+        $this->originalOnceIncludes = ClassPreservingVm::extractOriginalOnceIncludes($code);
         if ($this->config->hasLayers()) {
             if ($hadInlineHtml && $this->config->get('mixed_html_skip_aggressive', true)) {
                 $layers = $this->config->getLayers();
@@ -333,10 +341,9 @@ final class Obfuscator
                 'flatten'      => (bool) $this->config->get('vm_flatten'),
                 'stateMachine' => (bool) $this->config->get('vm_state_machine'),
                 'chunks'       => (int) $this->config->get('vm_chunks'),
-                // P6: ModuleLinker 模块目录（命中清单的函数调用内联进同一 Program）
-                // 默认使用内置模块目录（内置 base64 等"原生函数替换"模块），
-                // 若显式指定 vm_linker 则以其为准。
-                'moduleDir'    => $this->resolveModuleDir($this->effectiveModuleDir()),
+                // P6: ModuleLinker 模块目录（仅显式配置自定义 vm_linker 时链接字节码模块；
+                // 默认内置 PHP 重实现模块在解释执行下极慢，原生名称隐藏由 natTbl 密文承担）
+                'moduleDir'    => $this->resolveModuleDir($this->vmBytecodeModuleDir()),
                 'junk'         => (int) $this->config->get('vm_junk'),
                 // P8: 五个架构方向（默认全关）
                 'keychain'       => (bool) $this->config->get('vm_keychain'),
@@ -595,6 +602,12 @@ final class Obfuscator
             if ($this->selfcheck && !$bindingInjected && ($layer['name'] ?? '') === 'shell:vm') {
                 $current = $this->injectShellBinding($current);
                 $bindingInjected = true;
+                if (is_string($dumpLayers) && $dumpLayers !== '') {
+                    @file_put_contents(
+                        rtrim($dumpLayers, '/') . '/' . sprintf('%02d_bound_after_vm.php', $layerSeq),
+                        $current
+                    );
+                }
             }
         }
         if ($tokens !== null) {
@@ -1717,7 +1730,19 @@ final class Obfuscator
             foreach ($art['linker']['skips'] as $fn => $reason) {
                 $this->logger->warn("shell:vm module-link 跳过 {$fn}: {$reason}");
             }
-            return $this->markArtifact($art['php']);
+            // 顶层具名函数原生桩：纯 VM 默认只把函数编进字节码表，跨文件直接调用、
+            // use function、字符串回调与 function_exists 需要真实 PHP 函数入口。
+            if (!class_exists('FunctionStubber', false)) {
+                require_once __DIR__ . '/FunctionStubber.php';
+            }
+            $fuid = 'f' . substr(sha1('fnp#' . $src), 0, 12);
+            $phpArt = FunctionStubber::wrapPlain($art['php'], $art['program'] ?? [], $src, $fuid);
+            $dbgArtDir = getenv('OBF_VM_ART');
+            if (is_string($dbgArtDir) && $dbgArtDir !== '') {
+                @mkdir($dbgArtDir, 0777, true);
+                @file_put_contents(rtrim($dbgArtDir, '/') . '/' . date('His') . '_' . substr(md5($phpArt), 0, 8) . '.php', $phpArt);
+            }
+            return $this->markArtifact($phpArt);
         } catch (Throwable $e) {
             // 直接编译失败（典型：带 `namespace X { ... }` 块 / 真实类声明的产物，
             // 这类结构无法等价表达成 VM 字节码）。绝不能"原样返回"——那等于这一层
@@ -1832,9 +1857,16 @@ final class Obfuscator
             'chunks'      => (int) ($params['chunks'] ?? 3),
             'baseDir'     => $this->srcFile !== '' ? dirname($this->srcFile) : '',
             'curFile'     => $this->srcFile,
-            'moduleDir'   => $this->resolveModuleDir($this->effectiveModuleDir(
-                (string) ($params['modules'] ?? $params['moduleDir'] ?? '')
-            )),
+            'preStubRequires' => $this->originalOnceIncludes,
+            // P6: 默认内置模块是常用 C 内置函数的纯 PHP 字节码重实现（base64_dec 等）。
+            // 在 shell:vm 里隐式内联它们会把一次 O(1) C 调用变成数万条解释执行的字节码循环
+            // （再叠加传递式链接 chr/strlen/substr 模块），实测单次方法慢 60~2500 倍，
+            // 自举混淆器自身跑在 VM 里时会被放大成“假死”（几小时跑不完一个文件）。
+            // 故内置模块只在显式指定 `modules` / `moduleDir` 层参数或自定义 `vm_linker`
+            // 时才链入 shell:vm；原生名称隐藏由加密 natTbl 与 builtinReplace 承担，
+            // 需要模块内联混淆时可用 shell:module_link 原生层（零解释器开销）。
+            // ModuleLinker / buildArtifact 直接传 moduleDir 的契约保持不变。
+            'moduleDir'   => $this->resolveModuleDir($this->vmBytecodeModuleDir($params)),
             'junk'         => (int) ($params['junk'] ?? 0),
             'keychain'       => (bool) ($params['keychain'] ?? false),
             'builtinReplace' => (bool) ($params['builtinReplace'] ?? false),
@@ -1854,6 +1886,9 @@ final class Obfuscator
             'jit'            => (bool) ($params['jit'] ?? $this->config->get('vm_jit')),
             'inloop'         => (bool) ($params['inloop'] ?? $this->config->get('vm_inloop')),
             'selfcheck'      => (bool) ($params['selfcheck'] ?? $this->selfcheck),
+            // 跨文件外部函数签名（refs 等）：仅进 sigCache 不进 funcNames，供 CALL_NATIVE 引用位生成
+            'externalFuncSigs' => ($this->symbols !== null && method_exists($this->symbols, 'vmFunctionSigs'))
+                ? $this->symbols->vmFunctionSigs() : [],
         ];
     }
 
@@ -1862,6 +1897,22 @@ final class Obfuscator
      * 优先级：分层参数 override > 散装键 vm_linker > 内置模块目录（vm_link_modules 开启时）。
      * 全部为空/关闭则返回 ''（不启用模块链接）。
      */
+    /**
+     * shell:vm 专用的模块目录折算：仅用户显式配置自定义 vm_linker 或层 modules 参数时
+     * 才链接字节码模块，默认不隐式附加内置 PHP 重实现模块（见 vmOpts 内说明）。
+     */
+    private function vmBytecodeModuleDir(array $params = []): string
+    {
+        $explicit = (string) ($params['modules'] ?? $params['moduleDir'] ?? '');
+        if (trim($explicit) !== '') {
+            return $this->effectiveModuleDir($explicit);
+        }
+        if (trim((string) $this->config->get('vm_linker')) !== '') {
+            return $this->effectiveModuleDir();
+        }
+        return '';
+    }
+
     private function effectiveModuleDir(string $override = ''): string
     {
         if (trim($override) !== '') {

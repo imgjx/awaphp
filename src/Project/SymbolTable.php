@@ -32,6 +32,9 @@ final class SymbolTable
     /** @var array<string,string> 函数名：原名 => 混淆名 */
     private array $funcMap = [];
 
+    /** @var array<string,array{names:array,refs:array,variadic:bool}> 原始函数签名（键为 FQCN 或全局短名） */
+    private array $funcSigs = [];
+
     /** @var array<string,string> 类名：原名 => 混淆名 */
     private array $classMap = [];
 
@@ -217,6 +220,74 @@ final class SymbolTable
         return $this->funcMap;
     }
 
+    /**
+     * 从文件 token 流提取顶层函数签名（按声明命名空间补全为 FQCN）。
+     * 供跨文件 VM 调用把外部函数引用参数位登记进 sigCache（而非 funcNames，
+     * 使调用点仍走 CALL_NATIVE 命中函数原生桩，同时正确生成引用实参）。
+     */
+    public static function extractFunctionSigs(array $tokens): array
+    {
+        if (!class_exists('FunctionStubber', false)) {
+            require_once __DIR__ . '/../Vm/FunctionStubber.php';
+        }
+        $src = '';
+        foreach ($tokens as $t) {
+            $src .= is_array($t) ? (string) $t[1] : (string) $t;
+        }
+        $out = [];
+        foreach (FunctionStubber::collect($src) as $f) {
+            $out[$f['key']] = [
+                'names'    => [],
+                'refs'     => array_fill_keys(array_map('intval', array_keys($f['bindRefs'])), true),
+                'variadic' => (bool) ($f['variadic'] ?? false),
+            ];
+        }
+        return $out;
+    }
+
+    /** @param array<string,array> $sigs */
+    public function addFunctionSigs(array $sigs): void
+    {
+        foreach ($sigs as $k => $sig) {
+            if (is_string($k) && $k !== '' && is_array($sig)) {
+                $this->funcSigs[$k] = $sig;
+            }
+        }
+    }
+
+    /**
+     * 映射到 VM 编译期可见名称的外部函数签名表：
+     *  - 命名空间函数不改名，键即原 FQCN（如 MultiDemo\Util\bump）；
+     *  - 全局命名空间被改名的函数，调用点已被 FunctionObfuscator 改成混淆名，
+     *    故键换成混淆名，调用点按混淆名查 sigCache 才能命中 refs。
+     */
+    public function vmFunctionSigs(): array
+    {
+        $out = [];
+        foreach ($this->funcSigs as $orig => $sig) {
+            $key = $orig;
+            if (strpos($orig, '\\') === false && isset($this->funcMap[$orig])) {
+                $key = $this->funcMap[$orig];
+            }
+            $out[$key] = $sig;
+        }
+        return $out;
+    }
+
+    /** @return array<string,true> 全局命名空间 by-ref 函数的混淆后名称集合 */
+    public function vmByRefFunctionNames(): array
+    {
+        $out = [];
+        foreach ($this->funcSigs as $orig => $sig) {
+            if (strpos($orig, '\\') !== false || empty($sig['refs'])) {
+                continue;
+            }
+            $obf = $this->funcMap[$orig] ?? $orig;
+            $out[$obf] = true;
+        }
+        return $out;
+    }
+
     /** @return array<string,string> */
     public function classMap(): array
     {
@@ -229,6 +300,7 @@ final class SymbolTable
         return [
             'func'   => $this->funcMap,
             'class'  => $this->classMap,
+            'sigs'   => $this->funcSigs,
             'declared' => [
                 'func'  => array_keys($this->funcs),
                 'class' => array_keys($this->classes),
@@ -240,6 +312,7 @@ final class SymbolTable
     public static function fromArray(array $a): self
     {
         $t = new self();
+        $t->addFunctionSigs(is_array($a['sigs'] ?? null) ? $a['sigs'] : []);
         $funcs  = is_array($a['func'] ?? null) ? $a['func'] : [];
         $classes = is_array($a['class'] ?? null) ? $a['class'] : [];
         $t->adopt($funcs, $classes);
