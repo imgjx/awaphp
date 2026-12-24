@@ -1,3 +1,42 @@
+## v1.3.4 — VM semantics & reference fidelity, cross-file collaboration, shell scope isolation
+
+> **(1) Array spread and `\u{...}` escapes fixed.** Array unpacking (`...`) now preserves
+> string keys and re-indexes integer keys correctly. `\u{...}` decoding in both the string
+> encoder and the VM literal decoder no longer advances the cursor two extra bytes and eats
+> subsequent characters.
+>
+> **(2) VM semantics & reference fidelity.** Ordinary assignment expressions (`$a = ($arr['k'] = 9)`,
+> chained/compound/property assignments) now store through temporaries instead of `DUP` stack
+> misalignment. Property-offset lvalues (`$o->prop[$k]`) compile to pure bytecode; `function &`
+> methods and cross-file functions preserve reference returns end-to-end (CPV `function &`
+> bridge, `FunctionStubber` reference stubs, `CALL_RR` write-through, `FunctionSplitter`
+> skipping reference-return bodies). `MAKE_REF_EL` and `INDEX_SET` no longer clobber string
+> bases into arrays (`$s[0]` closure arguments and `$id[0] = ...` string offset assignment keep
+> native semantics).
+>
+> **(3) Cross-file & namespace collaboration.** Plain-VM files now emit real top-level function
+> stubs for cross-file calls, `use function`, string callbacks and `function_exists`. Namespace
+> functions keep their names; cross-file by-ref signatures prevent encoding reference calls
+> into `call_user_func`. `const` declarations honour FQCN and `use const` aliases. CPV preloads
+> original `require_once`/`include_once` dependencies and includes type-declaring files natively
+> so `trait`/`extends` stubs resolve. Top-level `continue` targets, adjacent `while` loops vs
+> `do-while` continuations, and bracketed `namespace { }` hoisting are handled correctly.
+>
+> **(4) Shell scope isolation and lint accuracy.** `EvalShell`, `GzEncoder` and `AntiTamper` use
+> per-instance non-colliding variable names (`NameStyle::varName` now deduplicates labels per
+> instance) and IIFE/`use`-captured anti-tamper guards so nested `eval` and VM `include` bridges
+> cannot overwrite host frame variables or misread `$GLOBALS`. `SemanticRewriter` no longer
+> mistakes `const ECHO` / `const PRINT` / `const RETURN` names for statement keywords and injects
+> function calls into constant expressions. `Lint` counts interpolation braces correctly and
+> treats `php -l` as authoritative.
+>
+> **(5) Bootstrap and cross-obfuscation verified.** The obfuscator obfuscated with itself at
+> `ultra` builds with 0 warnings (173/173 `php -l` pass, byte-identical `--info`/`--help`). That
+> obfuscated obfuscator then obfuscated four multi-file projects at `high` and `ultra` (8/8):
+> all 0 warnings, all files lint-clean, runtime stdout byte-identical to native baselines, and
+> all declared symbols present. Bytecode modules are now only linked into `shell:vm` when
+> explicitly configured (avoiding interpreted re-implementations of C builtins).
+
 ## v1.3.3 — real zero-eval build, dynamic gates in method bodies, VM loop fix
 
 > **(1) Real zero-`eval` build.** The build step no longer evaluates *any* user-supplied
