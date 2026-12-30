@@ -20,6 +20,8 @@ Every artifact passes `php -l`, and **the runtime output is byte-for-byte identi
 >
 > **If your IDE or antivirus flags `VirtualMachine.php`, just add it to the trust list / whitelist.** The same applies to any other false positive: the full source is in this repository and can be audited.
 
+Good grief! This damn scanner is so stupid, flagging everything as malware!
+
 </span>
 
 ---
